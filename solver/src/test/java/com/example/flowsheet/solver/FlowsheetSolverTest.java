@@ -45,8 +45,10 @@ class FlowsheetSolverTest {
 
         Map<String, StreamState> result = new FlowsheetSolver().solve(flowsheet);
 
-        assertEquals(List.of(70.0, 80.0),
-                result.get("S_M1_P1").componentMolarFlows());
+        assertEquals(
+                List.of(70.0, 80.0),
+                result.get("S_M1_P1").componentMolarFlows()
+        );
         assertEquals(150.0, result.get("S_M1_P1").totalFlow(), 1e-9);
     }
 
@@ -165,33 +167,170 @@ class FlowsheetSolverTest {
 
         assertEquals(90.0, result.get("S_B_PRODUCT").totalFlow(), 1e-9);
         assertEquals(40.0, result.get("S_GAS").totalFlow(), 1e-9);
-        assertEquals(90.0,
-                result.get("S_B_PRODUCT").componentMolarFlows().get(1), 1e-9);
-        assertEquals(30.0,
-                result.get("S_GAS").componentMolarFlows().get(0), 1e-9);
-        assertEquals(10.0,
-                result.get("S_GAS").componentMolarFlows().get(2), 1e-9);
+        assertEquals(
+                90.0,
+                result.get("S_B_PRODUCT").componentMolarFlows().get(1),
+                1e-9
+        );
+        assertEquals(
+                30.0,
+                result.get("S_GAS").componentMolarFlows().get(0),
+                1e-9
+        );
+        assertEquals(
+                10.0,
+                result.get("S_GAS").componentMolarFlows().get(2),
+                1e-9
+        );
     }
 
     @Test
-    void rejectsCycleUntilRecycleSupportIsImplemented() {
+    void solvesRecyclePurgeFlowsheet() {
         Flowsheet flowsheet = new Flowsheet(
-                List.of(new Component("A", "A")),
                 List.of(
-                        new Unit("R1", UnitType.REACTOR, Map.of()),
-                        new Unit("R2", UnitType.REACTOR, Map.of())
+                        new Component("A", "A"),
+                        new Component("B", "B"),
+                        new Component("I", "I")
                 ),
                 List.of(
-                        new ProcessStream("S1", "R1", "R2"),
-                        new ProcessStream("S2", "R2", "R1")
+                        new Unit("FRESH", UnitType.FEED, Map.of(
+                                "totalFlow", 110.0,
+                                "moleFractions", List.of(
+                                        100.0 / 110.0,
+                                        0.0,
+                                        10.0 / 110.0
+                                )
+                        )),
+                        new Unit("M1", UnitType.MIXER, Map.of()),
+                        new Unit("R1", UnitType.REACTOR, Map.of(
+                                "stoichiometry", List.of(-1.0, 1.0, 0.0),
+                                "basisComponent", "A",
+                                "conversion", 0.5
+                        )),
+                        new Unit("SEP1", UnitType.SEPARATOR, Map.of(
+                                "componentRecoveryByOutlet", Map.of(
+                                        "S_B_PRODUCT", List.of(0.0, 1.0, 0.0),
+                                        "S_GAS", List.of(1.0, 0.0, 1.0)
+                                )
+                        )),
+                        new Unit("SP1", UnitType.SPLITTER, Map.of(
+                                "splitFractions", Map.of(
+                                        "S_RECYCLE", 0.9,
+                                        "S_PURGE", 0.1
+                                )
+                        )),
+                        new Unit("P_B", UnitType.PRODUCT, Map.of()),
+                        new Unit("P_PURGE", UnitType.PRODUCT, Map.of())
+                ),
+                List.of(
+                        new ProcessStream("S_FRESH", "FRESH", "M1"),
+                        new ProcessStream("S_RECYCLE", "SP1", "M1"),
+                        new ProcessStream("S_MIXED", "M1", "R1"),
+                        new ProcessStream("S_EFFLUENT", "R1", "SEP1"),
+                        new ProcessStream("S_B_PRODUCT", "SEP1", "P_B"),
+                        new ProcessStream("S_GAS", "SEP1", "SP1"),
+                        new ProcessStream("S_PURGE", "SP1", "P_PURGE")
                 )
         );
 
-        IllegalArgumentException error = assertThrows(
-                IllegalArgumentException.class,
-                () -> new FlowsheetSolver().solve(flowsheet)
+        Map<String, StreamState> result = new FlowsheetSolver().solve(flowsheet);
+
+        assertComponentFlows(
+                List.of(900.0 / 11.0, 0.0, 90.0),
+                result.get("S_RECYCLE"),
+                1e-6
+        );
+        assertComponentFlows(
+                List.of(2000.0 / 11.0, 0.0, 100.0),
+                result.get("S_MIXED"),
+                1e-6
+        );
+        assertComponentFlows(
+                List.of(1000.0 / 11.0, 1000.0 / 11.0, 100.0),
+                result.get("S_EFFLUENT"),
+                1e-6
+        );
+        assertComponentFlows(
+                List.of(0.0, 1000.0 / 11.0, 0.0),
+                result.get("S_B_PRODUCT"),
+                1e-6
+        );
+        assertComponentFlows(
+                List.of(100.0 / 11.0, 0.0, 10.0),
+                result.get("S_PURGE"),
+                1e-6
+        );
+    }
+
+    @Test
+    void reportsRecycleNonConvergenceWithDedicatedException() {
+        RecycleConvergenceException error = assertThrows(
+                RecycleConvergenceException.class,
+                () -> new FlowsheetSolver().solve(nonConvergingRecycleFlowsheet())
         );
 
-        assertTrue(error.getMessage().contains("cycle"));
+        assertTrue(error.getMessage().contains(
+                "Recycle calculation did not converge after 1000 iterations"
+        ));
+        assertTrue(error.getMessage().contains(
+                "maximum relative residual was"
+        ));
+    }
+
+    private Flowsheet nonConvergingRecycleFlowsheet() {
+        return new Flowsheet(
+                List.of(
+                        new Component("A", "A"),
+                        new Component("B", "B")
+                ),
+                List.of(
+                        new Unit("F1", UnitType.FEED, Map.of(
+                                "totalFlow", 1.0,
+                                "moleFractions", List.of(1.0, 0.0)
+                        )),
+                        new Unit("M1", UnitType.MIXER, Map.of()),
+                        new Unit("R1", UnitType.REACTOR, Map.of(
+                                "basisComponent", "A",
+                                "stoichiometry", List.of(-1.0, 2.0),
+                                "conversion", 1.0
+                        )),
+                        new Unit("R2", UnitType.REACTOR, Map.of(
+                                "basisComponent", "B",
+                                "stoichiometry", List.of(2.0, -1.0),
+                                "conversion", 1.0
+                        )),
+                        new Unit("SP1", UnitType.SPLITTER, Map.of(
+                                "splitFractions", Map.of(
+                                        "S_RECYCLE", 0.5,
+                                        "S_PURGE", 0.5
+                                )
+                        )),
+                        new Unit("P1", UnitType.PRODUCT, Map.of())
+                ),
+                List.of(
+                        new ProcessStream("S_FRESH", "F1", "M1"),
+                        new ProcessStream("S_RECYCLE", "SP1", "M1"),
+                        new ProcessStream("S_MIXED", "M1", "R1"),
+                        new ProcessStream("S_R1_R2", "R1", "R2"),
+                        new ProcessStream("S_R2_SP1", "R2", "SP1"),
+                        new ProcessStream("S_PURGE", "SP1", "P1")
+                )
+        );
+    }
+
+    private static void assertComponentFlows(
+            List<Double> expected,
+            StreamState actual,
+            double tolerance
+    ) {
+        assertEquals(expected.size(), actual.componentMolarFlows().size());
+
+        for (int i = 0; i < expected.size(); i++) {
+            assertEquals(
+                    expected.get(i),
+                    actual.componentMolarFlows().get(i),
+                    tolerance
+            );
+        }
     }
 }

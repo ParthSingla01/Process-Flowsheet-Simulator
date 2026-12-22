@@ -1,8 +1,9 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   addEdge,
   Background,
   Controls,
+  EdgeChangeset,
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
@@ -11,7 +12,7 @@ import {
   useReactFlow
 } from '@xyflow/react';
 
-import '@xyflow/react/dist/style.css';
+import '@xyflow/react/style.css';
 import './App.css';
 
 const initialNodes = [
@@ -101,15 +102,293 @@ function stableStringify(value) {
   return JSON.stringify(value);
 }
 
+function validateFlowsheetDraft(components, nodes, edges) {
+  const errors = [];
+
+  const isFiniteNumber = (value) =>
+    typeof value === 'number' && Number.isFinite(value);
+
+  const isObject = (value) =>
+    value !== null && typeof value === 'object' && !Array.isArray(value);
+
+  function checkIds(label, ids) {
+    const seen = new Set();
+
+    for (const id of ids) {
+      if (typeof id !== 'string' || id.trim() === '') {
+        errors.push(`${label} ID must not be blank`);
+      } else if (seen.has(id)) {
+        errors.push(`Duplicate ${label} ID: ${id}`);
+      } else {
+        seen.add(id);
+      }
+    }
+  }
+
+  checkIds('component', components.map((component) => component.id));
+  checkIds('unit', nodes.map((node) => node.id));
+  checkIds('stream', edges.map((edge) => edge.id));
+
+  const componentIds = new Set(components.map((component) => component.id));
+  const unitIds = new Set(nodes.map((node) => node.id));
+  const incoming = new Map(nodes.map((node) => [node.id, 0]));
+  const outgoing = new Map(nodes.map((node) => [node.id, 0]));
+
+  for (const edge of edges) {
+    if (!unitIds.has(edge.source)) {
+      errors.push(
+        `Stream ${edge.id} references unknown source unit: ${edge.source}`
+      );
+    } else {
+      outgoing.set(edge.source, outgoing.get(edge.source) + 1);
+    }
+
+    if (!unitIds.has(edge.target)) {
+      errors.push(
+        `Stream ${edge.id} references unknown destination unit: ${edge.target}`
+      );
+    } else {
+      incoming.set(edge.target, incoming.get(edge.target) + 1);
+    }
+  }
+
+  const portRules = {
+    FEED: {
+      expected: '0 incoming and 1 outgoing',
+      valid: (inCount, outCount) => inCount === 0 && outCount === 1
+    },
+    MIXER: {
+      expected: 'at least 2 incoming and exactly 1 outgoing',
+      valid: (inCount, outCount) => inCount >= 2 && outCount === 1
+    },
+    SPLITTER: {
+      expected: 'exactly 1 incoming and at least 2 outgoing',
+      valid: (inCount, outCount) => inCount === 1 && outCount >= 2
+    },
+    SEPARATOR: {
+      expected: 'exactly 1 incoming and at least 2 outgoing',
+      valid: (inCount, outCount) => inCount === 1 && outCount >= 2
+    },
+    REACTOR: {
+      expected: 'exactly 1 incoming and 1 outgoing',
+      valid: (inCount, outCount) => inCount === 1 && outCount === 1
+    },
+    PRODUCT: {
+      expected: 'exactly 1 incoming and 0 outgoing',
+      valid: (inCount, outCount) => inCount === 1 && outCount === 0
+    }
+  };
+
+  for (const node of nodes) {
+    const unitId = node.id;
+    const type = node.data?.unitType;
+    const params = node.data?.params ?? {};
+    const inCount = incoming.get(unitId) ?? 0;
+    const outCount = outgoing.get(unitId) ?? 0;
+    const outputIds = edges
+      .filter((edge) => edge.source === unitId)
+      .map((edge) => edge.id);
+
+    if (!type) {
+      errors.push(`Unit ${unitId} has no type`);
+      continue;
+    }
+
+    const rule = portRules[type];
+
+    if (!rule) {
+      errors.push(`Unit ${unitId} has unsupported type: ${type}`);
+      continue;
+    }
+
+    if (!rule.valid(inCount, outCount)) {
+      errors.push(
+        `Unit ${unitId} (${type}) expects ${rule.expected}; got ` +
+          `${inCount} incoming and ${outCount} outgoing streams`
+      );
+    }
+
+    if (type === 'FEED') {
+      if (!isFiniteNumber(params.totalFlow) || params.totalFlow <= 0) {
+        errors.push(`Feed ${unitId} total flow must be finite and positive`);
+      }
+
+      const fractions = params.moleFractions;
+
+      if (
+        !Array.isArray(fractions) ||
+        fractions.length !== components.length
+      ) {
+        errors.push(
+          `Feed ${unitId} must have one mole fraction per component`
+        );
+      } else if (
+        !fractions.every(
+          (fraction) => isFiniteNumber(fraction) && fraction >= 0
+        )
+      ) {
+        errors.push(
+          `Feed ${unitId} mole fractions must be finite and non-negative`
+        );
+      } else {
+        const total = fractions.reduce((sum, fraction) => sum + fraction, 0);
+
+        if (Math.abs(total - 1) > 1e-9) {
+          errors.push(`Feed ${unitId} mole fractions must sum to 1`);
+        }
+      }
+    }
+
+    if (type === 'SPLITTER' && outputIds.length >= 2) {
+      const splitFractions = params.splitFractions;
+      const hasExactKeys =
+        isObject(splitFractions) &&
+        Object.keys(splitFractions).length === outputIds.length &&
+        outputIds.every((id) =>
+          Object.prototype.hasOwnProperty.call(splitFractions, id)
+        );
+
+      if (!hasExactKeys) {
+        errors.push(
+          `Splitter ${unitId} needs one split fraction for each outlet stream`
+        );
+      } else {
+        const fractions = outputIds.map((id) => splitFractions[id]);
+        const valuesAreValid = fractions.every(
+          (fraction) =>
+            isFiniteNumber(fraction) &&
+            fraction >= 0 &&
+            fraction <= 1
+        );
+
+        if (!valuesAreValid) {
+          errors.push(
+            `Splitter ${unitId} fractions must be between 0 and 1`
+          );
+        } else {
+          const total = fractions.reduce((sum, fraction) => sum + fraction, 0);
+
+          if (Math.abs(total - 1) > 1e-9) {
+            errors.push(`Splitter ${unitId} fractions must sum to 1`);
+          }
+        }
+      }
+    }
+
+    if (type === 'SEPARATOR' && outputIds.length >= 2) {
+      const recoveryMap = params.componentRecoveryByOutlet;
+      const hasExactKeys =
+        isObject(recoveryMap) &&
+        Object.keys(recoveryMap).length === outputIds.length &&
+        outputIds.every((id) =>
+          Object.prototype.hasOwnProperty.call(recoveryMap, id)
+        );
+
+      if (!hasExactKeys) {
+        errors.push(
+          `Separator ${unitId} needs recovery data for each outlet stream`
+        );
+      } else {
+        const vectorsAreValid = outputIds.every((id) => {
+          const recoveries = recoveryMap[id];
+
+          return (
+            Array.isArray(recoveries) &&
+            recoveries.length === components.length &&
+            recoveries.every(
+              (recovery) =>
+                isFiniteNumber(recovery) &&
+                recovery >= 0 &&
+                recovery <= 1
+            )
+          );
+        });
+
+        if (!vectorsAreValid) {
+          errors.push(
+            `Separator ${unitId} needs one recovery from 0 to 1 per component and outlet`
+          );
+        } else {
+          components.forEach((component, componentIndex) => {
+            const total = outputIds.reduce(
+              (sum, id) => sum + recoveryMap[id][componentIndex],
+              0
+            );
+
+            if (Math.abs(total - 1) > 1e-9) {
+              errors.push(
+                `Separator ${unitId} recoveries for component ${component.id} must sum to 1`
+              );
+            }
+          });
+        }
+      }
+    }
+
+    if (type === 'REACTOR') {
+      const basisIndex = components.findIndex(
+        (component) => component.id === params.basisComponent
+      );
+
+      if (
+        typeof params.basisComponent !== 'string' ||
+        !componentIds.has(params.basisComponent)
+      ) {
+        errors.push(
+          `Reactor ${unitId} must select a valid basis component`
+        );
+      }
+
+      const stoichiometry = params.stoichiometry;
+
+      if (
+        !Array.isArray(stoichiometry) ||
+        stoichiometry.length !== components.length
+      ) {
+        errors.push(
+          `Reactor ${unitId} must have one stoichiometric coefficient per component`
+        );
+      } else if (!stoichiometry.every(isFiniteNumber)) {
+        errors.push(
+          `Reactor ${unitId} stoichiometric coefficients must be finite numbers`
+        );
+      } else if (basisIndex >= 0 && stoichiometry[basisIndex] >= 0) {
+        errors.push(
+          `Reactor ${unitId} basis component must have a negative coefficient`
+        );
+      }
+
+      if (
+        !isFiniteNumber(params.conversion) ||
+        params.conversion < 0 ||
+        params.conversion > 1
+      ) {
+        errors.push(
+          `Reactor ${unitId} conversion must be between 0 and 1`
+        );
+      }
+    }
+  }
+
+  return [...new Set(errors)];
+}
+
 function FlowEditor() {
   const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges);
   const [components, setComponents] = useState(initialComponents);
   const [selectedNodeId, setSelectedNodeId] = useState(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState(null);
+  const [savedFlowsheets, setSavedFlowsheets] = useState([]);
+  const [isLoadingList, setIsLoadingList] = useState(false);
+  const [listError, setListError] = useState('');
 
   const [loadId, setLoadId] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isUpdating, setIsUpdating] = useState(false);
+  const [deletingFlowsheetId, setDeletingFlowsheetId] = useState('');
+  const isDeleting = Boolean(deletingFlowsheetId);
   const [isSolving, setIsSolving] = useState(false);
 
   const [savedId, setSavedId] = useState('');
@@ -124,6 +403,7 @@ function FlowEditor() {
   const { screenToFlowPosition, fitView } = useReactFlow();
 
   const selectedNode = nodes.find((node) => node.id === selectedNodeId);
+  const selectedEdge = edges.find((edge) => edge.id === selectedEdgeId);
 
   const currentPayloadKey = stableStringify(
     toFlowsheetPayload(components, nodes, edges)
@@ -131,6 +411,34 @@ function FlowEditor() {
 
   const hasUnsavedChanges =
     !savedId || currentPayloadKey !== savedPayloadKey;
+
+  const validationErrors = validateFlowsheetDraft(
+    components,
+    nodes,
+    edges
+  );
+
+  const solveDisabled =
+    !savedId ||
+    hasUnsavedChanges ||
+    validationErrors.length > 0 ||
+    isSaving ||
+    isUpdating ||
+    isDeleting ||
+    isSolving ||
+    isLoading;
+
+  const solveButtonTitle = isSolving
+    ? 'Solving the saved snapshot.'
+    : !savedId
+      ? 'Create or load a flowsheet before solving.'
+      : hasUnsavedChanges
+        ? 'Create a new snapshot before solving these edits.'
+        : validationErrors.length > 0
+          ? 'Fix the validation errors before solving.'
+          : isLoading || isSaving || isUpdating || isDeleting
+            ? 'Wait for the current operation to finish.'
+            : 'Solve this saved snapshot.';
 
   const rawMoleFractions = components.map(
     (_, index) =>
@@ -155,7 +463,7 @@ function FlowEditor() {
         selectedMoleFractions[index] >= 0 &&
         selectedMoleFractions[index] <= 1
     ) &&
-    Math.abs(fractionTotal - 1) < 0.001;
+    Math.abs(fractionTotal - 1) <= 1e-9;
 
   const selectedSplitterOutputs =
     selectedNode?.data.unitType === 'SPLITTER'
@@ -188,6 +496,53 @@ function FlowEditor() {
         splitFractionValues[index] <= 1
     ) &&
     Math.abs(splitFractionTotal - 1) <= 1e-9;
+
+  const selectedSeparatorOutputs =
+    selectedNode?.data.unitType === 'SEPARATOR'
+      ? edges.filter((edge) => edge.source === selectedNode.id)
+      : [];
+
+  const selectedComponentRecovery =
+    selectedNode?.data.params?.componentRecoveryByOutlet ?? {};
+
+  const recoveryMatrix = components.map((_, componentIndex) =>
+    selectedSeparatorOutputs.map(
+      (edge) =>
+        selectedComponentRecovery[edge.id]?.[componentIndex] ?? ''
+    )
+  );
+
+  const numericRecoveryMatrix = recoveryMatrix.map((row) =>
+    row.map((value) => (value === '' ? NaN : Number(value)))
+  );
+
+  const recoveryTotals = numericRecoveryMatrix.map((row) =>
+    row.reduce((sum, recovery) => sum + recovery, 0)
+  );
+
+  const separatorIsValid =
+    selectedSeparatorOutputs.length >= 2 &&
+    recoveryMatrix.every((row, componentIndex) =>
+      row.every(
+        (value, outletIndex) =>
+          value !== '' &&
+          Number.isFinite(
+            numericRecoveryMatrix[componentIndex][outletIndex]
+          ) &&
+          numericRecoveryMatrix[componentIndex][outletIndex] >= 0 &&
+          numericRecoveryMatrix[componentIndex][outletIndex] <= 1
+      )
+    ) &&
+    recoveryTotals.every((total) => Math.abs(total - 1) <= 1e-9);
+
+  const separatorRecoverySummary = components
+    .map((component, index) => {
+      const total = recoveryTotals[index];
+      return `${component.name}: ${
+        Number.isFinite(total) ? total.toFixed(3) : '—'
+      }`;
+    })
+    .join(' · ');
 
   const reactorParams = selectedNode?.data.params ?? {};
   const storedReactorStoichiometry = Array.isArray(
@@ -291,6 +646,41 @@ function FlowEditor() {
         );
       }
 
+      if (sourceNode?.data.unitType === 'SEPARATOR') {
+        const outletIds = [
+          ...edges
+            .filter((edge) => edge.source === connection.source)
+            .map((edge) => edge.id),
+          streamId
+        ];
+
+        const equalRecovery = 1 / outletIds.length;
+        const componentRecoveryByOutlet = Object.fromEntries(
+          outletIds.map((id) => [
+            id,
+            components.map(() => equalRecovery)
+          ])
+        );
+
+        setNodes((currentNodes) =>
+          currentNodes.map((node) =>
+            node.id === connection.source
+              ? {
+                  ...node,
+                  data: {
+                    ...node.data,
+                    params: {
+                      ...(node.data.params ?? {}),
+                      componentRecoveryByOutlet
+                    }
+                  }
+                }
+              : node
+          )
+        );
+      }
+
+      setSelectedEdgeId(null);
       setEdges((currentEdges) =>
         addEdge(
           { ...connection, id: streamId, label: streamId },
@@ -298,65 +688,155 @@ function FlowEditor() {
         )
       );
     },
-    [edges, nodes, setEdges, setNodes]
+    [components, edges, nodes, setEdges, setNodes]
   );
 
   function handleEdgesChange(changes) {
     onEdgesChange(changes);
 
     const removedIds = changes
-      .filter((change) => change.type === 'remove')
+      .getByType('remove')
       .map((change) => change.id);
 
     if (removedIds.length === 0) return;
 
+    if (removedIds.includes(selectedEdgeId)) {
+      setSelectedEdgeId(null);
+    }
+
     setNodes((currentNodes) =>
       currentNodes.map((node) => {
-        const isAffectedSplitter =
+        const removedSplitterOutlet =
           node.data.unitType === 'SPLITTER' &&
           edges.some(
             (edge) =>
               edge.source === node.id && removedIds.includes(edge.id)
           );
 
-        if (!isAffectedSplitter) return node;
+        if (removedSplitterOutlet) {
+          const remainingEdges = edges.filter(
+            (edge) =>
+              edge.source === node.id && !removedIds.includes(edge.id)
+          );
 
-        const remainingEdges = edges.filter(
-          (edge) =>
-            edge.source === node.id && !removedIds.includes(edge.id)
-        );
+          const oldFractions = node.data.params?.splitFractions ?? {};
+          const weights = remainingEdges.map((edge) => {
+            const fraction = Number(oldFractions[edge.id] ?? 0);
+            return Number.isFinite(fraction) && fraction > 0
+              ? fraction
+              : 0;
+          });
 
-        const oldFractions = node.data.params?.splitFractions ?? {};
-        const weights = remainingEdges.map((edge) => {
-          const fraction = Number(oldFractions[edge.id] ?? 0);
-          return Number.isFinite(fraction) && fraction > 0 ? fraction : 0;
-        });
+          const total = weights.reduce(
+            (sum, fraction) => sum + fraction,
+            0
+          );
 
-        const total = weights.reduce((sum, fraction) => sum + fraction, 0);
-        const normalized =
-          total > 0
-            ? weights.map((fraction) => fraction / total)
-            : weights.map(() => 1 / weights.length);
+          const normalized =
+            total > 0
+              ? weights.map((fraction) => fraction / total)
+              : weights.map(() => 1 / weights.length);
 
-        const splitFractions = Object.fromEntries(
-          remainingEdges.map((edge, index) => [
-            edge.id,
-            normalized[index]
-          ])
-        );
+          const splitFractions = Object.fromEntries(
+            remainingEdges.map((edge, index) => [
+              edge.id,
+              normalized[index]
+            ])
+          );
 
-        return {
-          ...node,
-          data: {
-            ...node.data,
-            params: {
-              ...(node.data.params ?? {}),
-              splitFractions
+          return {
+            ...node,
+            data: {
+              ...node.data,
+              params: {
+                ...(node.data.params ?? {}),
+                splitFractions
+              }
             }
-          }
-        };
+          };
+        }
+
+        const removedSeparatorOutlet =
+          node.data.unitType === 'SEPARATOR' &&
+          edges.some(
+            (edge) =>
+              edge.source === node.id && removedIds.includes(edge.id)
+          );
+
+        if (removedSeparatorOutlet) {
+          const remainingEdges = edges.filter(
+            (edge) =>
+              edge.source === node.id && !removedIds.includes(edge.id)
+          );
+
+          const oldRecoveryMap =
+            node.data.params?.componentRecoveryByOutlet ?? {};
+          const componentRecoveryByOutlet = {};
+
+          components.forEach((_, componentIndex) => {
+            const weights = remainingEdges.map((edge) => {
+              const recovery = Number(
+                oldRecoveryMap[edge.id]?.[componentIndex] ?? 0
+              );
+
+              return Number.isFinite(recovery) && recovery > 0
+                ? recovery
+                : 0;
+            });
+
+            const total = weights.reduce(
+              (sum, recovery) => sum + recovery,
+              0
+            );
+
+            const normalized =
+              total > 0
+                ? weights.map((recovery) => recovery / total)
+                : weights.map(() => 1 / weights.length);
+
+            remainingEdges.forEach((edge, outletIndex) => {
+              if (!componentRecoveryByOutlet[edge.id]) {
+                componentRecoveryByOutlet[edge.id] = [];
+              }
+
+              componentRecoveryByOutlet[edge.id][componentIndex] =
+                normalized[outletIndex];
+            });
+          });
+
+          return {
+            ...node,
+            data: {
+              ...node.data,
+              params: {
+                ...(node.data.params ?? {}),
+                componentRecoveryByOutlet
+              }
+            }
+          };
+        }
+
+        return node;
       })
     );
+  }
+
+  function deleteSelectedStream() {
+    if (
+      !selectedEdge ||
+      isLoading ||
+      isSaving ||
+      isUpdating ||
+      isDeleting ||
+      isSolving
+    ) return;
+
+    const streamId = selectedEdge.id;
+    handleEdgesChange(
+      new EdgeChangeset([{ id: streamId, type: 'remove' }])
+    );
+    setSaveError('');
+    setSaveMessage(`Deleted stream ${streamId}. Save as a new snapshot to keep this change.`);
   }
 
   function updateUnitParams(unitId, updateParams) {
@@ -403,6 +883,8 @@ function FlowEditor() {
       };
     } else if (kind.type === 'SPLITTER') {
       params = { splitFractions: {} };
+    } else if (kind.type === 'SEPARATOR') {
+      params = { componentRecoveryByOutlet: {} };
     } else if (kind.type === 'REACTOR') {
       params = {
         basisComponent: components[0]?.id ?? '',
@@ -427,6 +909,7 @@ function FlowEditor() {
     };
 
     setNodes((currentNodes) => [...currentNodes, newNode]);
+    setSelectedEdgeId(null);
     setSelectedNodeId(id);
   }
 
@@ -470,6 +953,33 @@ function FlowEditor() {
         [streamId]: value
       }
     }));
+  }
+
+  function updateSelectedSeparatorRecovery(
+    streamId,
+    componentIndex,
+    value
+  ) {
+    if (!selectedNode) return;
+
+    updateUnitParams(selectedNode.id, (params) => {
+      const currentMap = params.componentRecoveryByOutlet ?? {};
+      const currentVector = Array.isArray(currentMap[streamId])
+        ? components.map(
+            (_, index) => currentMap[streamId][index] ?? ''
+          )
+        : components.map(() => '');
+
+      currentVector[componentIndex] = value;
+
+      return {
+        ...params,
+        componentRecoveryByOutlet: {
+          ...currentMap,
+          [streamId]: currentVector
+        }
+      };
+    });
   }
 
   function updateSelectedReactorParam(field, value, componentIndex) {
@@ -542,6 +1052,39 @@ function FlowEditor() {
               params: {
                 ...(node.data.params ?? {}),
                 stoichiometry: [...stoichiometry, 0]
+              }
+            }
+          };
+        }
+
+        if (node.data.unitType === 'SEPARATOR') {
+          const oldMap =
+            node.data.params?.componentRecoveryByOutlet ?? {};
+          const outletEdges = edges.filter(
+            (edge) => edge.source === node.id
+          );
+          const defaultRecovery =
+            outletEdges.length > 0 ? 1 / outletEdges.length : 0;
+
+          const componentRecoveryByOutlet = Object.fromEntries(
+            outletEdges.map((edge) => {
+              const oldVector = Array.isArray(oldMap[edge.id])
+                ? components.map(
+                    (_, index) => oldMap[edge.id][index] ?? 0
+                  )
+                : components.map(() => 0);
+
+              return [edge.id, [...oldVector, defaultRecovery]];
+            })
+          );
+
+          return {
+            ...node,
+            data: {
+              ...node.data,
+              params: {
+                ...(node.data.params ?? {}),
+                componentRecoveryByOutlet
               }
             }
           };
@@ -642,14 +1185,88 @@ function FlowEditor() {
           };
         }
 
+        if (node.data.unitType === 'SEPARATOR') {
+          const params = node.data.params ?? {};
+          const oldMap = params.componentRecoveryByOutlet ?? {};
+          const componentRecoveryByOutlet = Object.fromEntries(
+            Object.entries(oldMap).map(([streamId, recoveries]) => [
+              streamId,
+              Array.isArray(recoveries)
+                ? recoveries.filter((_, index) => index !== removeIndex)
+                : []
+            ])
+          );
+
+          return {
+            ...node,
+            data: {
+              ...node.data,
+              params: {
+                ...params,
+                componentRecoveryByOutlet
+              }
+            }
+          };
+        }
+
         return node;
       })
     );
   }
 
-  async function loadFlowsheet() {
-    const requestedId = loadId.trim();
-    if (!requestedId) return;
+  const loadSavedFlowsheets = useCallback(async () => {
+    setIsLoadingList(true);
+    setListError('');
+
+    try {
+      const response = await fetch('/api/flowsheets');
+      const responseBody = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        throw new Error(
+          responseBody?.message ??
+            responseBody?.error ??
+            `Could not load saved flowsheets (HTTP ${response.status})`
+        );
+      }
+
+      if (!Array.isArray(responseBody)) {
+        throw new Error('The API returned an invalid flowsheet list.');
+      }
+
+      setSavedFlowsheets(responseBody);
+    } catch (error) {
+      setListError(
+        error instanceof Error ? error.message : 'Could not load saved flowsheets'
+      );
+    } finally {
+      setIsLoadingList(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSavedFlowsheets();
+  }, [loadSavedFlowsheets]);
+
+  async function loadFlowsheet(idToLoad = loadId) {
+    const requestedId = String(idToLoad ?? '').trim();
+    if (
+      !requestedId ||
+      isLoading ||
+      isSaving ||
+      isUpdating ||
+      isDeleting ||
+      isSolving
+    ) {
+      return;
+    }
+
+    if (
+      hasUnsavedChanges &&
+      !window.confirm('Discard unsaved changes and load this saved flowsheet?')
+    ) {
+      return;
+    }
 
     setIsLoading(true);
     setSaveError('');
@@ -728,13 +1345,14 @@ function FlowEditor() {
         )
       );
       setSelectedNodeId(null);
+      setSelectedEdgeId(null);
       setSavedId(id);
       setLoadId(id);
       setSolveResult(null);
       setSolveError('');
       setSaveMessage(`Loaded flowsheet ${id}`);
 
-      requestAnimationFrame(() => fitView({ padding: 0.2 }));
+      requestAnimationFrame(() => fitView({ padding: 20 }));
     } catch (error) {
       setSaveError(
         error instanceof Error ? error.message : 'Load request failed'
@@ -745,6 +1363,17 @@ function FlowEditor() {
   }
 
   async function createFlowsheet() {
+    if (
+      validationErrors.length > 0 ||
+      isLoading ||
+      isSaving ||
+      isUpdating ||
+      isDeleting ||
+      isSolving
+    ) {
+      return;
+    }
+
     setIsSaving(true);
     setSaveMessage('');
     setSaveError('');
@@ -788,6 +1417,7 @@ function FlowEditor() {
         currentEdges.map((edge) => ({ ...edge, label: edge.id }))
       );
       setSaveMessage(`Created flowsheet ${id}`);
+      void loadSavedFlowsheets();
     } catch (error) {
       setSaveError(
         error instanceof Error ? error.message : 'Request failed'
@@ -797,8 +1427,138 @@ function FlowEditor() {
     }
   }
 
+  async function updateFlowsheet() {
+    if (
+      !savedId ||
+      !hasUnsavedChanges ||
+      validationErrors.length > 0 ||
+      isLoading ||
+      isSaving ||
+      isUpdating ||
+      isDeleting ||
+      isSolving
+    ) {
+      return;
+    }
+
+    const idToUpdate = savedId;
+    const payload = toFlowsheetPayload(components, nodes, edges);
+
+    setIsUpdating(true);
+    setSaveMessage('');
+    setSaveError('');
+
+    try {
+      const response = await fetch(
+        `/api/flowsheets/${encodeURIComponent(idToUpdate)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }
+      );
+
+      const responseBody = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        throw new Error(
+          responseBody?.message ??
+            responseBody?.error ??
+            responseBody?.detail ??
+            `Update failed (HTTP ${response.status})`
+        );
+      }
+
+      const updatedId = responseBody?.id ?? idToUpdate;
+      setSavedId(updatedId);
+      setLoadId(updatedId);
+      setSavedPayloadKey(stableStringify(payload));
+      setSolveResult(null);
+      setSolveError('');
+      setEdges((currentEdges) =>
+        currentEdges.map((edge) => ({ ...edge, label: edge.id }))
+      );
+      setSaveMessage(`Updated flowsheet ${updatedId}`);
+      void loadSavedFlowsheets();
+    } catch (error) {
+      setSaveError(
+        error instanceof Error ? error.message : 'Update request failed'
+      );
+    } finally {
+      setIsUpdating(false);
+    }
+  }
+
+  async function deleteSavedFlowsheet(id) {
+    if (
+      !id ||
+      isLoading ||
+      isSaving ||
+      isUpdating ||
+      isDeleting ||
+      isSolving
+    ) {
+      return;
+    }
+
+    const confirmationMessage = id === savedId
+      ? `Delete saved flowsheet ${id}? The current canvas will remain as an unsaved draft.`
+      : `Delete saved flowsheet ${id}? This cannot be undone.`;
+
+    if (!window.confirm(confirmationMessage)) return;
+
+    setDeletingFlowsheetId(id);
+    setSaveMessage('');
+    setSaveError('');
+
+    try {
+      const response = await fetch(
+        `/api/flowsheets/${encodeURIComponent(id)}`,
+        { method: 'DELETE' }
+      );
+
+      const responseBody = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        throw new Error(
+          responseBody?.message ??
+            responseBody?.error ??
+            responseBody?.detail ??
+            `Delete failed (HTTP ${response.status})`
+        );
+      }
+
+      setSavedFlowsheets((currentFlowsheets) =>
+        currentFlowsheets.filter((flow) => flow.id !== id)
+      );
+
+      if (id === savedId) {
+        setSavedId('');
+        setLoadId('');
+        setSavedPayloadKey('');
+        setSolveResult(null);
+        setSolveError('');
+        setEdges((currentEdges) =>
+          currentEdges.map((edge) => ({ ...edge, label: edge.id }))
+        );
+      }
+
+      setSaveMessage(
+        id === savedId
+          ? `Deleted flowsheet ${id}. The current canvas is now an unsaved draft.`
+          : `Deleted flowsheet ${id}`
+      );
+    } catch (error) {
+      setSaveError(
+        error instanceof Error ? error.message : 'Delete request failed'
+      );
+    } finally {
+      setDeletingFlowsheetId('');
+    }
+  }
+
   async function solveFlowsheet() {
-    if (!savedId || hasUnsavedChanges) return;
+    if (solveDisabled) return;
 
     setIsSolving(true);
     setSolveError('');
@@ -881,7 +1641,14 @@ function FlowEditor() {
             />
             <button
               type="submit"
-              disabled={!loadId.trim() || isLoading || isSaving || isSolving}
+              disabled={
+                !loadId.trim() ||
+                isLoading ||
+                isSaving ||
+                isUpdating ||
+                isDeleting ||
+                isSolving
+              }
             >
               {isLoading ? 'Loading…' : 'Load'}
             </button>
@@ -901,14 +1668,22 @@ function FlowEditor() {
           </span>
 
           <button
-            className="create-button"
+            className={`create-button ${isSaving ? 'is-busy' : ''}`}
             type="button"
             onClick={createFlowsheet}
             disabled={
               isSaving ||
+              isUpdating ||
+              isDeleting ||
               isLoading ||
               isSolving ||
+              validationErrors.length > 0 ||
               Boolean(savedId && !hasUnsavedChanges)
+            }
+            title={
+              savedId && !hasUnsavedChanges
+                ? 'This snapshot is saved. Make an edit to save a new snapshot.'
+                : 'Create a saved snapshot of the current flowsheet.'
             }
           >
             {isSaving
@@ -920,17 +1695,35 @@ function FlowEditor() {
                   : 'Saved'}
           </button>
 
+          {savedId && hasUnsavedChanges && (
+            <button
+              className="update-button"
+              type="button"
+              onClick={updateFlowsheet}
+              disabled={
+                isSaving ||
+                isUpdating ||
+                isDeleting ||
+                isLoading ||
+                isSolving ||
+                validationErrors.length > 0
+              }
+              title={
+                validationErrors.length > 0
+                  ? 'Fix validation errors before updating this saved flowsheet.'
+                  : 'Replace the currently saved flowsheet in place.'
+              }
+            >
+              {isUpdating ? 'Updating…' : 'Update saved'}
+            </button>
+          )}
+
           <button
             className="solve-button"
             type="button"
             onClick={solveFlowsheet}
-            disabled={
-              !savedId ||
-              hasUnsavedChanges ||
-              isSaving ||
-              isSolving ||
-              isLoading
-            }
+            disabled={solveDisabled}
+            title={solveButtonTitle}
           >
             {isSolving ? 'Solving…' : 'Solve'}
           </button>
@@ -983,7 +1776,8 @@ function FlowEditor() {
             </div>
 
             <p className="components-help">
-              Feed fractions and reactor coefficients follow this list’s order.
+              Edit names here. Use × to delete a component; its feed fractions,
+              reactor coefficient, and separator recovery entries are updated.
             </p>
 
             <div className="component-list">
@@ -1000,8 +1794,8 @@ function FlowEditor() {
                   <button
                     className="remove-component-button"
                     type="button"
-                    title="Remove component"
-                    aria-label={`Remove component ${component.id}`}
+                    title={`Delete component ${component.id}`}
+                    aria-label={`Delete component ${component.id}`}
                     disabled={components.length <= 1}
                     onClick={() => removeComponent(index)}
                   >
@@ -1011,20 +1805,114 @@ function FlowEditor() {
               ))}
             </div>
           </section>
+
+          <section className="saved-flowsheets-panel">
+            <div className="saved-flowsheets-heading">
+              <div>
+                <span className="eyebrow">LIBRARY</span>
+                <h3>Saved flowsheets</h3>
+              </div>
+
+              <button
+                className="refresh-flowsheets-button"
+                type="button"
+                onClick={loadSavedFlowsheets}
+                disabled={isLoadingList}
+                aria-label="Refresh saved flowsheets"
+                title="Refresh"
+              >
+                {isLoadingList ? '…' : '↻'}
+              </button>
+            </div>
+
+            {listError && (
+              <p className="saved-flowsheets-error" role="alert">
+                {listError}
+              </p>
+            )}
+
+            {isLoadingList && savedFlowsheets.length === 0 ? (
+              <p className="saved-flowsheets-empty">Loading…</p>
+            ) : savedFlowsheets.length === 0 ? (
+              <p className="saved-flowsheets-empty">No saved flowsheets yet.</p>
+            ) : (
+              <div className="saved-flowsheet-list">
+                {savedFlowsheets.map((flow) => (
+                  <div className="saved-flowsheet-row" key={flow.id}>
+                    <button
+                      className={`saved-flowsheet-item ${
+                        flow.id === savedId ? 'is-current' : ''
+                      }`}
+                      type="button"
+                      title={flow.id}
+                      disabled={
+                        isLoading ||
+                        isSaving ||
+                        isUpdating ||
+                        isDeleting ||
+                        isSolving
+                      }
+                      onClick={() => loadFlowsheet(flow.id)}
+                    >
+                      <strong>{flow.id.slice(0, 8)}</strong>
+                      <small>
+                        {flow.createdAt
+                          ? new Date(flow.createdAt).toLocaleString()
+                          : 'Date unavailable'}
+                      </small>
+                      {flow.id === savedId && (
+                        <span className="current-flow-tag">
+                          {hasUnsavedChanges ? 'Edited' : 'Current'}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      className="delete-saved-flowsheet-button"
+                      type="button"
+                      aria-label={`Delete saved flowsheet ${flow.id}`}
+                      title={`Delete saved flowsheet ${flow.id}`}
+                      disabled={
+                        isLoading ||
+                        isSaving ||
+                        isUpdating ||
+                        isDeleting ||
+                        isSolving
+                      }
+                      onClick={() => deleteSavedFlowsheet(flow.id)}
+                    >
+                      {deletingFlowsheetId === flow.id ? '…' : '×'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </aside>
 
         <main className="canvas" ref={canvasRef}>
           <ReactFlow
             nodes={nodes}
             edges={edges}
+            forceColorMode="light"
+            deleteKeyCode={['Backspace', 'Delete']}
             onNodesChange={onNodesChange}
             onEdgesChange={handleEdgesChange}
             onConnect={onConnect}
-            onNodeClick={(_, node) => setSelectedNodeId(node.id)}
-            onPaneClick={() => setSelectedNodeId(null)}
+            onNodeClick={(_, node) => {
+              setSelectedEdgeId(null);
+              setSelectedNodeId(node.id);
+            }}
+            onEdgeClick={(_, edge) => {
+              setSelectedNodeId(null);
+              setSelectedEdgeId(edge.id);
+            }}
+            onPaneClick={() => {
+              setSelectedNodeId(null);
+              setSelectedEdgeId(null);
+            }}
             fitView
           >
-            <Background gap={24} size={1} />
+            <Background gap={24} size={1} color="#d0d5dd" />
             <MiniMap />
             <Controls />
           </ReactFlow>
@@ -1033,8 +1921,16 @@ function FlowEditor() {
         <aside className="sidebar inspector">
           <div className="panel-heading">
             <span className="eyebrow">CONFIGURE</span>
-            <h2>Block properties</h2>
-            <p>Choose a block to inspect it.</p>
+            <h2>
+              {selectedEdge && !selectedNode
+                ? 'Stream properties'
+                : 'Block properties'}
+            </h2>
+            <p>
+              {selectedEdge && !selectedNode
+                ? 'Inspect or delete the selected stream.'
+                : 'Select a block or stream on the canvas.'}
+            </p>
           </div>
 
           {selectedNode ? (
@@ -1190,6 +2086,77 @@ function FlowEditor() {
                 </div>
               )}
 
+              {selectedNode.data.unitType === 'SEPARATOR' && (
+                <div className="separator-fields">
+                  <div className="feed-heading">
+                    <strong>Component recovery by outlet</strong>
+                    <span>
+                      Each component’s recoveries across outlets must sum to 1.
+                    </span>
+                  </div>
+
+                  {selectedSeparatorOutputs.length > 0 && (
+                    <div className="separator-output-list">
+                      {selectedSeparatorOutputs.map((edge) => (
+                        <div
+                          className="separator-output-card"
+                          key={edge.id}
+                        >
+                          <strong>{edge.id}</strong>
+
+                          <div className="separator-recovery-list">
+                            {components.map((component, index) => (
+                              <label
+                                className="separator-recovery-row"
+                                htmlFor={`recovery-${selectedNode.id}-${edge.id}-${component.id}`}
+                                key={component.id}
+                              >
+                                <span>{component.name}</span>
+                                <input
+                                  className="feed-number-input"
+                                  id={`recovery-${selectedNode.id}-${edge.id}-${component.id}`}
+                                  type="number"
+                                  min="0"
+                                  max="1"
+                                  step="any"
+                                  value={
+                                    selectedComponentRecovery[edge.id]?.[
+                                      index
+                                    ] ?? ''
+                                  }
+                                  onChange={(event) => {
+                                    const rawValue = event.target.value;
+                                    updateSelectedSeparatorRecovery(
+                                      edge.id,
+                                      index,
+                                      rawValue === ''
+                                        ? ''
+                                        : Number(rawValue)
+                                    );
+                                  }}
+                                />
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div
+                    className={`composition-status ${
+                      separatorIsValid ? 'is-valid' : 'is-invalid'
+                    }`}
+                  >
+                    {selectedSeparatorOutputs.length < 2
+                      ? `Connect at least 2 outlet streams (${selectedSeparatorOutputs.length} connected).`
+                      : separatorIsValid
+                        ? 'Recoveries sum to 1 for every component.'
+                        : `Recovery totals — ${separatorRecoverySummary}. Each must equal 1.`}
+                  </div>
+                </div>
+              )}
+
               {selectedNode.data.unitType === 'REACTOR' && (
                 <div className="reactor-fields">
                   <div className="feed-heading">
@@ -1303,11 +2270,55 @@ function FlowEditor() {
                 positions and display labels are local to this editor.
               </div>
             </div>
+          ) : selectedEdge ? (
+            <div className="property-form">
+              <div className="selected-block">
+                <span className="selected-dot stream-dot" />
+                <div>
+                  <strong>{selectedEdge.id}</strong>
+                  <small>Selected stream</small>
+                </div>
+              </div>
+
+              <div className="read-only-field">
+                <span>From unit</span>
+                <code>{selectedEdge.source}</code>
+              </div>
+
+              <div className="read-only-field">
+                <span>To unit</span>
+                <code>{selectedEdge.target}</code>
+              </div>
+
+              <button
+                className="danger-button"
+                type="button"
+                onClick={deleteSelectedStream}
+                disabled={
+                  isLoading ||
+                  isSaving ||
+                  isUpdating ||
+                  isDeleting ||
+                  isSolving
+                }
+              >
+                Delete stream
+              </button>
+
+              <div className="inspector-note">
+                You can also select a stream and press Delete or Backspace.
+                Removing a stream updates splitter or separator outlet settings.
+                Save as a new snapshot to keep this change.
+              </div>
+            </div>
           ) : (
             <div className="empty-inspector">
               <div className="empty-icon">◇</div>
               <strong>Nothing selected</strong>
-              <p>Select a block on the canvas to edit its properties.</p>
+              <p>
+                Select a block to edit it, or click a stream line to inspect
+                and delete that stream.
+              </p>
             </div>
           )}
 
@@ -1323,6 +2334,17 @@ function FlowEditor() {
           {solveError && (
             <div className="api-feedback is-error" role="alert">
               {solveError}
+            </div>
+          )}
+
+          {validationErrors.length > 0 && (
+            <div className="validation-summary" role="alert">
+              <strong>Fix the flowsheet structure before saving</strong>
+              <ul>
+                {validationErrors.map((error, index) => (
+                  <li key={`${index}-${error}`}>{error}</li>
+                ))}
+              </ul>
             </div>
           )}
 

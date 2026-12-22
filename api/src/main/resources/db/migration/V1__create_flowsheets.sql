@@ -1,0 +1,5 @@
+CREATE TABLE flowsheets (
+    id UUID PRIMARY KEY,
+    flowsheet JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

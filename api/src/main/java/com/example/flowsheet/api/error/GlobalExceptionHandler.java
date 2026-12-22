@@ -1,5 +1,6 @@
 package com.example.flowsheet.api.error;
 
+import com.example.flowsheet.solver.RecycleConvergenceException;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,6 +18,18 @@ public class GlobalExceptionHandler {
 
     private static final Logger logger =
             LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    @ExceptionHandler(RecycleConvergenceException.class)
+    public ResponseEntity<ApiError> handleRecycleConvergence(
+            RecycleConvergenceException exception,
+            HttpServletRequest request
+    ) {
+        return response(
+                HttpStatus.UNPROCESSABLE_ENTITY,
+                exception.getMessage(),
+                request.getRequestURI()
+        );
+    }
 
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<ApiError> handleBadRequest(
@@ -37,7 +50,9 @@ public class GlobalExceptionHandler {
     ) {
         HttpStatusCode status = exception.getStatusCode();
         HttpStatus knownStatus = HttpStatus.resolve(status.value());
-        String error = knownStatus == null ? status.toString() : knownStatus.getReasonPhrase();
+        String error = knownStatus == null
+                ? status.toString()
+                : knownStatus.getReasonPhrase();
 
         return ResponseEntity.status(status).body(new ApiError(
                 Instant.now(),
