@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: flowsheet-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-flowsheet}
+      POSTGRES_USER: ${POSTGRES_USER:-flowsheet}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flowsheet_dev}
+      TZ: UTC
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    image: flowsheet-api:local
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    environment:
+      DB_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_DB:-flowsheet}"
+      DB_USERNAME: "${POSTGRES_USER:-flowsheet}"
+      DB_PASSWORD: "${POSTGRES_PASSWORD:-flowsheet_dev}"
+      TZ: UTC
+    ports:
+      - "${API_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    image: flowsheet-web:local
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    ports:
+      - "${WEB_PORT:-8088}:80"
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
