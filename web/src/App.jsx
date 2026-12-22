@@ -14,6 +14,20 @@ import {
 
 import '@xyflow/react/style.css';
 import './App.css';
+import heroImage from './hero.png';
+
+const THEME_STORAGE_KEY = 'flowsheet-simulator-theme';
+
+function getInitialTheme() {
+  try {
+    const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (storedTheme === 'light' || storedTheme === 'dark') return storedTheme;
+  } catch {
+    // Keep the dark-first default when browser storage is unavailable.
+  }
+
+  return 'dark';
+}
 
 const initialNodes = [
   {
@@ -374,6 +388,11 @@ function validateFlowsheetDraft(components, nodes, edges) {
 }
 
 function FlowEditor() {
+  const [theme, setTheme] = useState(getInitialTheme);
+  const [confirmation, setConfirmation] = useState(null);
+  const confirmationResolverRef = useRef(null);
+  const confirmationDialogRef = useRef(null);
+  const previousFocusRef = useRef(null);
   const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges);
   const [components, setComponents] = useState(initialComponents);
@@ -400,13 +419,84 @@ function FlowEditor() {
   const [solveResult, setSolveResult] = useState(null);
 
   const canvasRef = useRef(null);
-  const { screenToFlowPosition, fitView } = useReactFlow();
+  const { screenToFlowPosition, fitView, setViewport } = useReactFlow();
 
   const selectedNode = nodes.find((node) => node.id === selectedNodeId);
   const selectedEdge = edges.find((edge) => edge.id === selectedEdgeId);
 
+  const requestConfirmation = useCallback((details) => {
+    return new Promise((resolve) => {
+      const activeElement = document.activeElement;
+      previousFocusRef.current =
+        activeElement instanceof HTMLElement ? activeElement : null;
+      confirmationResolverRef.current = resolve;
+      setConfirmation(details);
+    });
+  }, []);
+
+  const settleConfirmation = useCallback((confirmed) => {
+    const resolve = confirmationResolverRef.current;
+    const previousFocus = previousFocusRef.current;
+
+    confirmationResolverRef.current = null;
+    previousFocusRef.current = null;
+    setConfirmation(null);
+
+    if (previousFocus) {
+      requestAnimationFrame(() => previousFocus.focus());
+    }
+
+    resolve?.(confirmed);
+  }, []);
+
+  useEffect(() => {
+    if (!confirmation) return undefined;
+
+    const dialog = confirmationDialogRef.current;
+    dialog?.querySelector('[data-autofocus]')?.focus();
+
+    function handleConfirmationKeyDown(event) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        settleConfirmation(false);
+        return;
+      }
+
+      if (event.key !== 'Tab' || !dialog) return;
+
+      const focusable = Array.from(
+        dialog.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      );
+
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    document.addEventListener('keydown', handleConfirmationKeyDown);
+    return () =>
+      document.removeEventListener('keydown', handleConfirmationKeyDown);
+  }, [confirmation, settleConfirmation]);
+
   const currentPayloadKey = stableStringify(
     toFlowsheetPayload(components, nodes, edges)
+  );
+  const blankDraftPayloadKey = stableStringify(
+    toFlowsheetPayload(initialComponents, [], [])
   );
 
   const hasUnsavedChanges =
@@ -1248,6 +1338,14 @@ function FlowEditor() {
     void loadSavedFlowsheets();
   }, [loadSavedFlowsheets]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Theme still works for this session if browser storage is unavailable.
+    }
+  }, [theme]);
+
   async function loadFlowsheet(idToLoad = loadId) {
     const requestedId = String(idToLoad ?? '').trim();
     if (
@@ -1261,11 +1359,17 @@ function FlowEditor() {
       return;
     }
 
-    if (
-      hasUnsavedChanges &&
-      !window.confirm('Discard unsaved changes and load this saved flowsheet?')
-    ) {
-      return;
+    if (hasUnsavedChanges) {
+      const confirmed = await requestConfirmation({
+        eyebrow: 'Load saved flowsheet',
+        title: 'Discard unsaved changes?',
+        message:
+          'Loading this saved flowsheet replaces the current canvas and discards its unsaved edits. The saved snapshot itself will remain unchanged.',
+        confirmLabel: 'Discard and load',
+        tone: 'warning'
+      });
+
+      if (!confirmed) return;
     }
 
     setIsLoading(true);
@@ -1360,6 +1464,48 @@ function FlowEditor() {
     } finally {
       setIsLoading(false);
     }
+  }
+
+  async function createBlankFlowsheet() {
+    if (
+      isLoading ||
+      isSaving ||
+      isUpdating ||
+      isDeleting ||
+      isSolving
+    ) {
+      return;
+    }
+
+    const hasDraftContent = currentPayloadKey !== blankDraftPayloadKey;
+    const hasUnsavedSavedDraft = Boolean(savedId && hasUnsavedChanges);
+
+    if (hasDraftContent || hasUnsavedSavedDraft) {
+      const confirmed = await requestConfirmation({
+        eyebrow: 'Start fresh',
+        title: 'Create a blank flowsheet?',
+        message:
+          'This clears the current canvas and resets components to A and B. Saved snapshots stay in your library.',
+        confirmLabel: 'Clear canvas',
+        tone: 'warning'
+      });
+
+      if (!confirmed) return;
+    }
+
+    setNodes([]);
+    setEdges([]);
+    setComponents(initialComponents.map((component) => ({ ...component })));
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    setSavedId('');
+    setSavedPayloadKey('');
+    setLoadId('');
+    setSolveResult(null);
+    setSolveError('');
+    setSaveError('');
+    setSaveMessage('Blank draft created. Add a unit operation to begin.');
+    setViewport({ x: 0, y: 0, zoom: 1 });
   }
 
   async function createFlowsheet() {
@@ -1501,11 +1647,18 @@ function FlowEditor() {
       return;
     }
 
-    const confirmationMessage = id === savedId
-      ? `Delete saved flowsheet ${id}? The current canvas will remain as an unsaved draft.`
-      : `Delete saved flowsheet ${id}? This cannot be undone.`;
+    const isCurrentFlowsheet = id === savedId;
+    const confirmed = await requestConfirmation({
+      eyebrow: 'Saved library',
+      title: 'Delete this flowsheet?',
+      message: isCurrentFlowsheet
+        ? `Flowsheet ${id} will be permanently removed. The current canvas will remain as an unsaved draft. This cannot be undone.`
+        : `Flowsheet ${id} will be permanently removed from the saved library. This cannot be undone.`,
+      confirmLabel: 'Delete flowsheet',
+      tone: 'danger'
+    });
 
-    if (!window.confirm(confirmationMessage)) return;
+    if (!confirmed) return;
 
     setDeletingFlowsheetId(id);
     setSaveMessage('');
@@ -1615,10 +1768,10 @@ function FlowEditor() {
   }
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-theme={theme}>
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark">FS</div>
+          <div className="brand-mark" aria-hidden="true">FS</div>
           <div>
             <strong>Process Flowsheet Simulator</strong>
             <span>Steady-state material balances</span>
@@ -1626,6 +1779,23 @@ function FlowEditor() {
         </div>
 
         <div className="topbar-actions">
+          <button
+            className="blank-button"
+            type="button"
+            onClick={createBlankFlowsheet}
+            disabled={
+              isLoading ||
+              isSaving ||
+              isUpdating ||
+              isDeleting ||
+              isSolving
+            }
+            title="Start a new blank flowsheet draft."
+          >
+            <span className="button-icon" aria-hidden="true">+</span>
+            <span>New blank</span>
+          </button>
+
           <form
             className="load-control"
             onSubmit={(event) => {
@@ -1635,7 +1805,7 @@ function FlowEditor() {
           >
             <input
               aria-label="Flowsheet ID to load"
-              placeholder="Flowsheet ID"
+              placeholder="Load by flowsheet ID"
               value={loadId}
               onChange={(event) => setLoadId(event.target.value)}
             />
@@ -1661,7 +1831,7 @@ function FlowEditor() {
             title={savedId || 'Current canvas is not saved yet'}
           >
             {!savedId
-              ? 'New flowsheet'
+              ? 'New draft'
               : hasUnsavedChanges
                 ? 'Unsaved changes'
                 : `Saved · ${savedId.slice(0, 8)}`}
@@ -1682,16 +1852,16 @@ function FlowEditor() {
             }
             title={
               savedId && !hasUnsavedChanges
-                ? 'This snapshot is saved. Make an edit to save a new snapshot.'
+                ? 'This snapshot is saved. Make an edit to create another snapshot.'
                 : 'Create a saved snapshot of the current flowsheet.'
             }
           >
             {isSaving
               ? 'Saving…'
               : !savedId
-                ? 'Create flowsheet'
+                ? 'Create snapshot'
                 : hasUnsavedChanges
-                  ? 'Save as new snapshot'
+                  ? 'Save as new'
                   : 'Saved'}
           </button>
 
@@ -1726,6 +1896,30 @@ function FlowEditor() {
             title={solveButtonTitle}
           >
             {isSolving ? 'Solving…' : 'Solve'}
+          </button>
+
+          <span className="toolbar-divider" aria-hidden="true" />
+
+          <button
+            className="theme-toggle"
+            type="button"
+            onClick={() => setTheme((currentTheme) =>
+              currentTheme === 'dark' ? 'light' : 'dark'
+            )}
+            aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+            title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
+          >
+            {theme === 'dark' ? (
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M20.2 15.3A8.6 8.6 0 0 1 8.7 3.8 8.7 8.7 0 1 0 20.2 15.3Z" />
+              </svg>
+            )}
+            <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
           </button>
         </div>
       </header>
@@ -1776,8 +1970,8 @@ function FlowEditor() {
             </div>
 
             <p className="components-help">
-              Edit names here. Use × to delete a component; its feed fractions,
-              reactor coefficient, and separator recovery entries are updated.
+              Add, rename, or remove compounds. Removing one also updates the
+              related feed, reactor, and separator data.
             </p>
 
             <div className="component-list">
@@ -1893,7 +2087,7 @@ function FlowEditor() {
           <ReactFlow
             nodes={nodes}
             edges={edges}
-            forceColorMode="light"
+            forceColorMode={theme}
             deleteKeyCode={['Backspace', 'Delete']}
             onNodesChange={onNodesChange}
             onEdgesChange={handleEdgesChange}
@@ -1912,10 +2106,59 @@ function FlowEditor() {
             }}
             fitView
           >
-            <Background gap={24} size={1} color="#d0d5dd" />
+            <Background gap={24} size={1} color="var(--canvas-dot)" />
             <MiniMap />
             <Controls />
           </ReactFlow>
+
+          <div className="canvas-toolbar">
+            <div className="canvas-workspace-title">
+              <span className="canvas-status-dot" aria-hidden="true" />
+              <div className="canvas-title-copy">
+                <strong>Flowsheet workspace</strong>
+                <small>
+                  {nodes.length} unit{nodes.length === 1 ? '' : 's'}
+                  {' · '}
+                  {edges.length} stream{edges.length === 1 ? '' : 's'}
+                </small>
+              </div>
+            </div>
+            <button
+              className="fit-view-button"
+              type="button"
+              onClick={() => fitView({ padding: 0.18, duration: 240 })}
+              disabled={nodes.length === 0}
+              title="Fit all unit operations into view"
+            >
+              Fit view
+            </button>
+          </div>
+
+          {nodes.length === 0 && (
+            <div className="empty-canvas-state">
+              <div className="empty-canvas-card">
+                <div className="empty-canvas-art">
+                  <img src={heroImage} alt="" />
+                </div>
+                <div className="empty-canvas-copy">
+                  <span className="eyebrow">NEW DRAFT</span>
+                  <h2>Start with a blank slate</h2>
+                  <p>
+                    Add unit operations from the left panel, then connect their
+                    ports to build your process.
+                  </p>
+                  <button
+                    className="empty-add-feed-button"
+                    type="button"
+                    onClick={() => addUnit(unitKinds[0])}
+                  >
+                    <span aria-hidden="true">+</span>
+                    Add a feed
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </main>
 
         <aside className="sidebar inspector">
@@ -2407,6 +2650,71 @@ function FlowEditor() {
           )}
         </aside>
       </div>
+
+      {confirmation && (
+        <div
+          className="confirmation-overlay"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              settleConfirmation(false);
+            }
+          }}
+        >
+          <section
+            className={`confirmation-dialog is-${confirmation.tone ?? 'warning'}`}
+            ref={confirmationDialogRef}
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="confirmation-title"
+            aria-describedby="confirmation-message"
+          >
+            <div className="confirmation-heading">
+              <div
+                className={`confirmation-icon is-${confirmation.tone ?? 'warning'}`}
+                aria-hidden="true"
+              >
+                {confirmation.tone === 'danger' ? (
+                  <svg viewBox="0 0 24 24">
+                    <path d="M4 7h16M10 11v6m4-6v6M5 7l1 14h12l1-14M9 7V4h6v3" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 24 24">
+                    <path d="M12 9v4m0 4h.01M10.3 3.9 2.7 17a2 2 0 0 0 1.7 3h15.2a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+                  </svg>
+                )}
+              </div>
+              <div className="confirmation-copy">
+                <span className="eyebrow">
+                  {confirmation.eyebrow ?? 'Confirm action'}
+                </span>
+                <h2 id="confirmation-title">{confirmation.title}</h2>
+              </div>
+            </div>
+
+            <p className="confirmation-message" id="confirmation-message">
+              {confirmation.message}
+            </p>
+
+            <div className="confirmation-actions">
+              <button
+                className="confirmation-cancel"
+                type="button"
+                data-autofocus
+                onClick={() => settleConfirmation(false)}
+              >
+                Cancel
+              </button>
+              <button
+                className={`confirmation-confirm is-${confirmation.tone ?? 'warning'}`}
+                type="button"
+                onClick={() => settleConfirmation(true)}
+              >
+                {confirmation.confirmLabel ?? 'Continue'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }
