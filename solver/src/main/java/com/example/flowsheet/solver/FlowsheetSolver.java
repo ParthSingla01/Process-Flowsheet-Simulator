@@ -24,6 +24,9 @@ public final class FlowsheetSolver {
 
     private static final int MAX_RECYCLE_ITERATIONS = 1_000;
     private static final double RECYCLE_RELATIVE_TOLERANCE = 1e-10;
+    private static final double MIN_WEGSTEIN_WEIGHT = -5.0;
+    private static final double MAX_WEGSTEIN_WEIGHT = 0.5;
+    private static final double MIN_WEGSTEIN_DELTA = 1e-12;
 
     private final TopologicalSorter topologicalSorter = new TopologicalSorter();
     private final SplitterModel splitterModel = new SplitterModel();
@@ -32,17 +35,33 @@ public final class FlowsheetSolver {
     private final ReactorModel reactorModel = new ReactorModel();
     private final SeparatorModel separatorModel = new SeparatorModel();
 
+    /**
+     * Solves a flowsheet and returns only its stream states for callers that do
+     * not need convergence diagnostics.
+     */
     public Map<String, StreamState> solve(Flowsheet flowsheet) {
+        return solveDetailed(flowsheet).streamStates();
+    }
+
+    /**
+     * Solves a flowsheet and reports recycle iteration count and final residual.
+     * Acyclic flowsheets return zero iterations and zero residual.
+     */
+    public SolveResult solveDetailed(Flowsheet flowsheet) {
         Optional<List<Unit>> acyclicOrder = topologicalSorter.trySort(flowsheet);
 
         if (acyclicOrder.isPresent()) {
-            return solveInOrder(flowsheet, acyclicOrder.get(), Map.of());
+            return new SolveResult(
+                    solveInOrder(flowsheet, acyclicOrder.get(), Map.of()),
+                    0,
+                    0.0
+            );
         }
 
         return solveWithRecycle(flowsheet);
     }
 
-    private Map<String, StreamState> solveWithRecycle(Flowsheet flowsheet) {
+    private SolveResult solveWithRecycle(Flowsheet flowsheet) {
         List<String> tearStreamIds =
                 topologicalSorter.findTearStreamIds(flowsheet);
 
@@ -68,6 +87,8 @@ public final class FlowsheetSolver {
         }
 
         double residual = Double.POSITIVE_INFINITY;
+        Map<String, StreamState> previousGuesses = null;
+        Map<String, StreamState> previousCalculatedStates = null;
 
         for (int iteration = 1; iteration <= MAX_RECYCLE_ITERATIONS; iteration++) {
             Map<String, StreamState> calculatedStates =
@@ -80,7 +101,7 @@ public final class FlowsheetSolver {
             );
 
             if (residual <= RECYCLE_RELATIVE_TOLERANCE) {
-                return calculatedStates;
+                return new SolveResult(calculatedStates, iteration, residual);
             }
 
             Map<String, StreamState> nextGuesses = new HashMap<>();
@@ -91,8 +112,21 @@ public final class FlowsheetSolver {
                             "No calculated state for tear stream " + tearStreamId
                     );
                 }
-                nextGuesses.put(tearStreamId, calculated);
+
+                StreamState nextGuess = calculated;
+                if (previousGuesses != null && previousCalculatedStates != null) {
+                    nextGuess = wegsteinUpdate(
+                            previousGuesses.get(tearStreamId),
+                            previousCalculatedStates.get(tearStreamId),
+                            guesses.get(tearStreamId),
+                            calculated
+                    );
+                }
+                nextGuesses.put(tearStreamId, nextGuess);
             }
+
+            previousGuesses = guesses;
+            previousCalculatedStates = calculatedStates;
             guesses = nextGuesses;
         }
 
@@ -100,6 +134,84 @@ public final class FlowsheetSolver {
                 MAX_RECYCLE_ITERATIONS,
                 residual
         );
+    }
+
+    /**
+     * Applies a bounded component-wise Wegstein acceleration step. The first
+     * recycle update uses successive substitution; acceleration starts once two
+     * fixed-point evaluations are available. The weight is clipped to [-5, 0.5]
+     * and output component flows are kept finite and non-negative.
+     */
+    private StreamState wegsteinUpdate(
+            StreamState previousGuess,
+            StreamState previousCalculated,
+            StreamState currentGuess,
+            StreamState currentCalculated
+    ) {
+        if (previousGuess == null
+                || previousCalculated == null
+                || currentGuess == null
+                || currentCalculated == null) {
+            return currentCalculated;
+        }
+
+        List<Double> previousX = previousGuess.componentMolarFlows();
+        List<Double> previousG = previousCalculated.componentMolarFlows();
+        List<Double> currentX = currentGuess.componentMolarFlows();
+        List<Double> currentG = currentCalculated.componentMolarFlows();
+
+        if (previousX.size() != previousG.size()
+                || previousX.size() != currentX.size()
+                || previousX.size() != currentG.size()) {
+            throw new IllegalStateException(
+                    "Component count changed while accelerating a recycle tear"
+            );
+        }
+
+        List<Double> acceleratedFlows = new ArrayList<>(currentG.size());
+        for (int index = 0; index < currentG.size(); index++) {
+            double xPrevious = previousX.get(index);
+            double gPrevious = previousG.get(index);
+            double xCurrent = currentX.get(index);
+            double gCurrent = currentG.get(index);
+            double next = gCurrent;
+            double xDelta = xCurrent - xPrevious;
+            double xScale = Math.max(
+                    1.0,
+                    Math.max(Math.abs(xCurrent), Math.abs(xPrevious))
+            );
+
+            if (Math.abs(xDelta) > MIN_WEGSTEIN_DELTA * xScale) {
+                double slope = (gCurrent - gPrevious) / xDelta;
+                double denominator = slope - 1.0;
+
+                if (Double.isFinite(slope)
+                        && Math.abs(denominator) > MIN_WEGSTEIN_DELTA) {
+                    double weight = slope / denominator;
+                    weight = Math.max(
+                            MIN_WEGSTEIN_WEIGHT,
+                            Math.min(MAX_WEGSTEIN_WEIGHT, weight)
+                    );
+                    next = weight * xCurrent + (1.0 - weight) * gCurrent;
+
+                    double boundedStep = 5.0 * Math.abs(gCurrent - xCurrent);
+                    double lowerBound = Math.max(
+                            0.0,
+                            Math.min(xCurrent, gCurrent) - boundedStep
+                    );
+                    double upperBound =
+                            Math.max(xCurrent, gCurrent) + boundedStep;
+                    next = Math.max(lowerBound, Math.min(upperBound, next));
+                }
+            }
+
+            if (!Double.isFinite(next)) {
+                next = gCurrent;
+            }
+            acceleratedFlows.add(Math.max(0.0, next));
+        }
+
+        return new StreamState(acceleratedFlows);
     }
 
     private double maximumRelativeResidual(

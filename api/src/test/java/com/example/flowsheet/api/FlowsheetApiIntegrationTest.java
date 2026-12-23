@@ -60,7 +60,7 @@ class FlowsheetApiIntegrationTest {
 
     @BeforeEach
     void clearDatabase() {
-        jdbcTemplate.update("DELETE FROM flowsheets");
+        jdbcTemplate.update("DELETE FROM flowsheets WHERE is_example = FALSE");
     }
 
     @Test
@@ -70,23 +70,27 @@ class FlowsheetApiIntegrationTest {
         assertEquals(
                 1L,
                 jdbcTemplate.queryForObject(
-                        "SELECT COUNT(*) FROM flowsheets",
+                        "SELECT COUNT(*) FROM flowsheets WHERE is_example = FALSE",
                         Long.class
                 )
         );
 
         mockMvc.perform(get("/flowsheets/{id}", id))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.id").value(id));
+                .andExpect(jsonPath("$.id").value(id))
+                .andExpect(jsonPath("$.name").value("Integration mixer"));
 
         mockMvc.perform(post("/flowsheets/{id}/solve", id))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("SOLVED"))
+                .andExpect(jsonPath("$.iterations").value(0))
+                .andExpect(jsonPath("$.residual").value(0.0))
                 .andExpect(jsonPath("$.streams[2].totalFlow").value(150.0));
     }
 
     @Test
-    void returnsEmptyArrayWhenNoFlowsheetsExist() throws Exception {
+    void publicLibraryStartsWithNamedReactorSeparatorAndRecycleExamples()
+            throws Exception {
         MvcResult result = mockMvc.perform(get("/flowsheets"))
                 .andExpect(status().isOk())
                 .andReturn();
@@ -96,7 +100,42 @@ class FlowsheetApiIntegrationTest {
         );
 
         assertTrue(flowsheets.isArray());
-        assertEquals(0, flowsheets.size());
+        assertEquals(3, flowsheets.size());
+        String summaries = flowsheets.toString();
+        assertTrue(summaries.contains("Example: Reactor"));
+        assertTrue(summaries.contains("Example: Separator"));
+        assertTrue(summaries.contains("Example: Recycle"));
+        for (JsonNode summary : flowsheets) {
+            assertTrue(summary.path("example").asBoolean());
+            assertFalse(summary.path("name").asText().isBlank());
+        }
+
+        for (String exampleId : new String[] {
+                "00000000-0000-4000-8000-000000000001",
+                "00000000-0000-4000-8000-000000000002",
+                "00000000-0000-4000-8000-000000000003"
+        }) {
+            mockMvc.perform(post("/flowsheets/{id}/solve", exampleId))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("SOLVED"));
+        }
+
+        mockMvc.perform(put(
+                        "/flowsheets/{id}",
+                        "00000000-0000-4000-8000-000000000001"
+                )
+
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(saveFlowsheetRequestBody(
+                                "Example edit attempt",
+                                mixerFlowsheetRequestBody()
+                        )))
+                .andExpect(status().isConflict());
+        mockMvc.perform(delete(
+                        "/flowsheets/{id}",
+                        "00000000-0000-4000-8000-000000000001"
+                ))
+                .andExpect(status().isConflict());
     }
 
     @Test
@@ -113,7 +152,7 @@ class FlowsheetApiIntegrationTest {
         );
 
         assertTrue(flowsheets.isArray());
-        assertEquals(2, flowsheets.size());
+        assertEquals(5, flowsheets.size());
 
         boolean foundFirst = false;
         boolean foundSecond = false;
@@ -125,6 +164,10 @@ class FlowsheetApiIntegrationTest {
             foundSecond |= secondId.equals(id);
 
             assertFalse(id.isBlank(), "Each summary should have an ID");
+            assertFalse(
+                    summary.path("name").asText().isBlank(),
+                    "Each summary should have a readable name"
+            );
             assertNotNull(
                     summary.get("createdAt"),
                     "Each summary should have createdAt"
@@ -144,6 +187,36 @@ class FlowsheetApiIntegrationTest {
     }
 
     @Test
+    void anyoneCanCreateUpdateAndDeletePublicFlowsheets() throws Exception {
+        String id = createMixerFlowsheet();
+        String updatedBody = saveFlowsheetRequestBody(
+                "Publicly updated mixer",
+                mixerFlowsheetRequestBody()
+                        .replace("\"totalFlow\": 100.0", "\"totalFlow\": 200.0")
+        );
+
+        mockMvc.perform(get("/flowsheets"))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/flowsheets/{id}", id))
+                .andExpect(status().isOk());
+        mockMvc.perform(post("/flowsheets/{id}/solve", id))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(put("/flowsheets/{id}", id)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(updatedBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("Publicly updated mixer"))
+                .andExpect(jsonPath("$.flowsheet.units[0].params.totalFlow")
+                        .value(200.0));
+
+        mockMvc.perform(delete("/flowsheets/{id}", id))
+                .andExpect(status().isNoContent());
+        mockMvc.perform(get("/flowsheets/{id}", id))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
     void returnsStructuredNotFoundForUnknownId() throws Exception {
         String unknownId = UUID.randomUUID().toString();
 
@@ -157,14 +230,19 @@ class FlowsheetApiIntegrationTest {
     @Test
     void updatesExistingFlowsheetInPlaceWithoutCreatingAnotherRow() throws Exception {
         String id = createMixerFlowsheet();
-        String updatedBody = mixerFlowsheetRequestBody()
-                .replace("\"totalFlow\": 100.0", "\"totalFlow\": 200.0");
+        String updatedBody = saveFlowsheetRequestBody(
+                "Renamed mixer snapshot",
+                mixerFlowsheetRequestBody()
+                        .replace("\"totalFlow\": 100.0", "\"totalFlow\": 200.0")
+        );
 
         mockMvc.perform(put("/flowsheets/{id}", id)
+
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(updatedBody))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(id))
+                .andExpect(jsonPath("$.name").value("Renamed mixer snapshot"))
                 .andExpect(jsonPath("$.flowsheet.units[0].params.totalFlow")
                         .value(200.0));
 
@@ -176,7 +254,7 @@ class FlowsheetApiIntegrationTest {
         assertEquals(
                 1L,
                 jdbcTemplate.queryForObject(
-                        "SELECT COUNT(*) FROM flowsheets",
+                        "SELECT COUNT(*) FROM flowsheets WHERE is_example = FALSE",
                         Long.class
                 ),
                 "An in-place update must not create another flowsheet row"
@@ -188,8 +266,12 @@ class FlowsheetApiIntegrationTest {
         String unknownId = UUID.randomUUID().toString();
 
         mockMvc.perform(put("/flowsheets/{id}", unknownId)
+
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(mixerFlowsheetRequestBody()))
+                        .content(saveFlowsheetRequestBody(
+                                "Unknown update",
+                                mixerFlowsheetRequestBody()
+                        )))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.status").value(404))
                 .andExpect(jsonPath("$.error").value("Not Found"))
@@ -208,7 +290,7 @@ class FlowsheetApiIntegrationTest {
         assertEquals(
                 0L,
                 jdbcTemplate.queryForObject(
-                        "SELECT COUNT(*) FROM flowsheets",
+                        "SELECT COUNT(*) FROM flowsheets WHERE is_example = FALSE",
                         Long.class
                 ),
                 "Deleting a flowsheet should remove its database row"
@@ -247,8 +329,9 @@ class FlowsheetApiIntegrationTest {
                 """;
 
         mockMvc.perform(post("/flowsheets")
+
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(invalidBody))
+                        .content(saveFlowsheetRequestBody("Duplicate units", invalidBody)))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status").value(400))
                 .andExpect(jsonPath("$.error").value("Bad Request"))
@@ -259,8 +342,12 @@ class FlowsheetApiIntegrationTest {
     @Test
     void createsPersistsAndSolvesRecyclePurgeFlowsheet() throws Exception {
         MvcResult createResult = mockMvc.perform(post("/flowsheets")
+
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(recyclePurgeFlowsheetRequestBody()))
+                        .content(saveFlowsheetRequestBody(
+                                "Recycle-purge integration",
+                                recyclePurgeFlowsheetRequestBody()
+                        )))
                 .andExpect(status().isCreated())
                 .andReturn();
 
@@ -273,7 +360,7 @@ class FlowsheetApiIntegrationTest {
         assertEquals(
                 1L,
                 jdbcTemplate.queryForObject(
-                        "SELECT COUNT(*) FROM flowsheets",
+                        "SELECT COUNT(*) FROM flowsheets WHERE is_example = FALSE",
                         Long.class
                 ),
                 "The cyclic flowsheet should be persisted"
@@ -289,6 +376,9 @@ class FlowsheetApiIntegrationTest {
         );
 
         assertEquals(id, solved.path("flowsheetId").asText());
+        assertTrue(solved.path("iterations").asInt() > 0);
+        assertTrue(Double.isFinite(solved.path("residual").asDouble()));
+        assertTrue(solved.path("residual").asDouble() <= 1e-10);
         assertComponentFlows(solved, "S_RECYCLE", 900.0 / 11.0, 0.0, 90.0);
         assertComponentFlows(solved, "S_MIXED", 2000.0 / 11.0, 0.0, 100.0);
         assertComponentFlows(
@@ -306,8 +396,12 @@ class FlowsheetApiIntegrationTest {
     void returnsStructuredUnprocessableEntityWhenRecycleDoesNotConverge()
             throws Exception {
         MvcResult createResult = mockMvc.perform(post("/flowsheets")
+
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(nonConvergingRecycleFlowsheetRequestBody()))
+                        .content(saveFlowsheetRequestBody(
+                                "Non-converging recycle",
+                                nonConvergingRecycleFlowsheetRequestBody()
+                        )))
                 .andExpect(status().isCreated())
                 .andReturn();
 
@@ -374,8 +468,12 @@ class FlowsheetApiIntegrationTest {
 
     private String createMixerFlowsheet() throws Exception {
         MvcResult result = mockMvc.perform(post("/flowsheets")
+
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(mixerFlowsheetRequestBody()))
+                        .content(saveFlowsheetRequestBody(
+                                "Integration mixer",
+                                mixerFlowsheetRequestBody()
+                        )))
                 .andExpect(status().isCreated())
                 .andReturn();
 
@@ -384,6 +482,11 @@ class FlowsheetApiIntegrationTest {
         );
 
         return created.get("id").asText();
+    }
+
+    private String saveFlowsheetRequestBody(String name, String flowsheetJson) {
+        return "{\"name\":\"" + name + "\",\"flowsheet\":"
+                + flowsheetJson + "}";
     }
 
     private String mixerFlowsheetRequestBody() {

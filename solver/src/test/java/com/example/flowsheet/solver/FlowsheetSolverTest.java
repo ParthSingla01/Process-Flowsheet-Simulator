@@ -43,8 +43,11 @@ class FlowsheetSolverTest {
                 )
         );
 
-        Map<String, StreamState> result = new FlowsheetSolver().solve(flowsheet);
+        SolveResult solveResult = new FlowsheetSolver().solveDetailed(flowsheet);
+        Map<String, StreamState> result = solveResult.streamStates();
 
+        assertEquals(0, solveResult.iterations());
+        assertEquals(0.0, solveResult.residual(), 0.0);
         assertEquals(
                 List.of(70.0, 80.0),
                 result.get("S_M1_P1").componentMolarFlows()
@@ -233,7 +236,12 @@ class FlowsheetSolverTest {
                 )
         );
 
-        Map<String, StreamState> result = new FlowsheetSolver().solve(flowsheet);
+        SolveResult solveResult = new FlowsheetSolver().solveDetailed(flowsheet);
+        Map<String, StreamState> result = solveResult.streamStates();
+
+        assertTrue(solveResult.iterations() > 0);
+        assertTrue(solveResult.iterations() < 1_000);
+        assertTrue(solveResult.residual() <= 1e-10);
 
         assertComponentFlows(
                 List.of(900.0 / 11.0, 0.0, 90.0),

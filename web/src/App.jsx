@@ -1,11 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   addEdge,
-  Background,
-  Controls,
   EdgeChangeset,
-  MiniMap,
-  ReactFlow,
   ReactFlowProvider,
   useEdgesState,
   useNodesState,
@@ -15,6 +11,13 @@ import {
 import '@xyflow/react/style.css';
 import './App.css';
 import heroImage from './hero.png';
+import CanvasWorkspace from './components/CanvasWorkspace.jsx';
+import FlowTopbar from './components/FlowTopbar.jsx';
+import PalettePanel from './components/PalettePanel.jsx';
+import PropertyInspector from './components/PropertyInspector.jsx';
+import ResultsPanel from './components/ResultsPanel.jsx';
+import WorkspaceResizeHandle from './components/WorkspaceResizeHandle.jsx';
+import unitKinds from './components/unitKinds.js';
 
 const THEME_STORAGE_KEY = 'flowsheet-simulator-theme';
 
@@ -61,19 +64,49 @@ const initialNodes = [
 ];
 
 const initialEdges = [
-  { id: 'S_F1_M1', source: 'F1', target: 'M1', label: 'S_F1_M1' },
-  { id: 'S_F2_M1', source: 'F2', target: 'M1', label: 'S_F2_M1' },
-  { id: 'S_M1_P1', source: 'M1', target: 'P1', label: 'S_M1_P1' }
+  {
+    id: 'S_F1_M1',
+    source: 'F1',
+    target: 'M1',
+    label: 'S1',
+    data: { displayName: 'S1' }
+  },
+  {
+    id: 'S_F2_M1',
+    source: 'F2',
+    target: 'M1',
+    label: 'S2',
+    data: { displayName: 'S2' }
+  },
+  {
+    id: 'S_M1_P1',
+    source: 'M1',
+    target: 'P1',
+    label: 'S3',
+    data: { displayName: 'S3' }
+  }
 ];
 
-const unitKinds = [
-  { type: 'FEED', title: 'Feed', prefix: 'F', symbol: 'IN', hint: 'Material source' },
-  { type: 'MIXER', title: 'Mixer', prefix: 'M', symbol: 'MX', hint: 'Combine streams' },
-  { type: 'SPLITTER', title: 'Splitter', prefix: 'SP', symbol: 'SP', hint: 'Divide a stream' },
-  { type: 'SEPARATOR', title: 'Separator', prefix: 'SEP', symbol: 'SEP', hint: 'Separate components' },
-  { type: 'REACTOR', title: 'Reactor', prefix: 'R', symbol: 'RX', hint: 'React components' },
-  { type: 'PRODUCT', title: 'Product', prefix: 'P', symbol: 'OUT', hint: 'Material destination' }
-];
+function displayNameForStream(edge, index) {
+  return edge.data?.displayName ?? `S${index + 1}`;
+}
+
+function nextStreamDisplayName(edges) {
+  const usedNames = new Set(
+    edges.map((edge, index) => displayNameForStream(edge, index))
+  );
+  let sequence = 1;
+
+  while (usedNames.has(`S${sequence}`)) {
+    sequence += 1;
+  }
+
+  return `S${sequence}`;
+}
+
+function csvCell(value) {
+  return `"${String(value ?? '').replaceAll('"', '""')}"`;
+}
 
 const initialComponents = [
   { id: 'A', name: 'A' },
@@ -114,6 +147,60 @@ function stableStringify(value) {
   }
 
   return JSON.stringify(value);
+}
+
+function cloneHistoryValue(value) {
+  if (Array.isArray(value)) return value.map(cloneHistoryValue);
+
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, child]) => [
+        key,
+        cloneHistoryValue(child)
+      ])
+    );
+  }
+
+  return value;
+}
+
+function createUndoSnapshot({
+  components,
+  nodes,
+  edges,
+  flowsheetName,
+  selectedNodeId,
+  selectedEdgeId
+}) {
+  return {
+    components: cloneHistoryValue(components),
+    nodes: cloneHistoryValue(nodes),
+    edges: cloneHistoryValue(edges),
+    flowsheetName,
+    selectedNodeId,
+    selectedEdgeId
+  };
+}
+
+function undoSnapshotKey(snapshot) {
+  return stableStringify({
+    components: snapshot.components,
+    flowsheetName: snapshot.flowsheetName,
+    nodes: snapshot.nodes.map(({ id, position, data }) => ({
+      id,
+      position,
+      data
+    })),
+    edges: snapshot.edges.map(({ id, source, target, sourceHandle, targetHandle, label, data }) => ({
+      id,
+      source,
+      target,
+      sourceHandle,
+      targetHandle,
+      label,
+      data
+    }))
+  });
 }
 
 function validateFlowsheetDraft(components, nodes, edges) {
@@ -389,6 +476,14 @@ function validateFlowsheetDraft(components, nodes, edges) {
 
 function FlowEditor() {
   const [theme, setTheme] = useState(getInitialTheme);
+  const [isPaletteOpen, setIsPaletteOpen] = useState(false);
+  const [isPaletteVisible, setIsPaletteVisible] = useState(true);
+  const [isInspectorVisible, setIsInspectorVisible] = useState(true);
+  const [isResultsVisible, setIsResultsVisible] = useState(false);
+  const [isWorkspaceSummaryVisible, setIsWorkspaceSummaryVisible] = useState(true);
+  const [paletteWidth, setPaletteWidth] = useState(254);
+  const [inspectorWidth, setInspectorWidth] = useState(294);
+  const [resultsHeight, setResultsHeight] = useState(250);
   const [confirmation, setConfirmation] = useState(null);
   const confirmationResolverRef = useRef(null);
   const confirmationDialogRef = useRef(null);
@@ -401,8 +496,11 @@ function FlowEditor() {
   const [savedFlowsheets, setSavedFlowsheets] = useState([]);
   const [isLoadingList, setIsLoadingList] = useState(false);
   const [listError, setListError] = useState('');
+  const [flowsheetName, setFlowsheetName] = useState('');
+  const [savedIsExample, setSavedIsExample] = useState(false);
+  const undoHistoryRef = useRef([]);
+  const [undoCount, setUndoCount] = useState(0);
 
-  const [loadId, setLoadId] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
@@ -421,8 +519,94 @@ function FlowEditor() {
   const canvasRef = useRef(null);
   const { screenToFlowPosition, fitView, setViewport } = useReactFlow();
 
+  const streamDisplayNames = useMemo(
+    () => new Map(edges.map((edge, index) => [
+      edge.id,
+      displayNameForStream(edge, index)
+    ])),
+    [edges]
+  );
+
   const selectedNode = nodes.find((node) => node.id === selectedNodeId);
   const selectedEdge = edges.find((edge) => edge.id === selectedEdgeId);
+  const undoStateRef = useRef({
+    components,
+    nodes,
+    edges,
+    flowsheetName,
+    selectedNodeId,
+    selectedEdgeId
+  });
+
+  useEffect(() => {
+    undoStateRef.current = {
+      components,
+      nodes,
+      edges,
+      flowsheetName,
+      selectedNodeId,
+      selectedEdgeId
+    };
+  }, [components, nodes, edges, flowsheetName, selectedNodeId, selectedEdgeId]);
+
+  const pushUndoSnapshot = useCallback((coalesceKey = '', coalesceWindowMs = 850) => {
+    const history = undoHistoryRef.current;
+    const now = Date.now();
+    const lastEntry = history.at(-1);
+
+    if (
+      coalesceKey &&
+      lastEntry?.coalesceKey === coalesceKey &&
+      now - lastEntry.lastActionAt < coalesceWindowMs
+    ) {
+      lastEntry.lastActionAt = now;
+      return;
+    }
+
+    const snapshot = createUndoSnapshot(undoStateRef.current);
+    const key = undoSnapshotKey(snapshot);
+
+    if (lastEntry?.key === key) return;
+
+    history.push({ snapshot, key, coalesceKey, lastActionAt: now });
+    if (history.length > 60) history.shift();
+    setUndoCount(history.length);
+  }, []);
+
+  function clearUndoHistory() {
+    undoHistoryRef.current = [];
+    setUndoCount(0);
+  }
+
+  function undoLastEdit() {
+    const history = undoHistoryRef.current;
+    const entry = history.pop();
+    if (!entry) return;
+
+    const { snapshot } = entry;
+    setNodes(cloneHistoryValue(snapshot.nodes));
+    setEdges(cloneHistoryValue(snapshot.edges));
+    setComponents(cloneHistoryValue(snapshot.components));
+    setFlowsheetName(snapshot.flowsheetName);
+    setSelectedNodeId(snapshot.selectedNodeId);
+    setSelectedEdgeId(snapshot.selectedEdgeId);
+
+    const previousEntry = history.at(-1);
+    if (previousEntry) {
+      previousEntry.coalesceKey = '';
+      previousEntry.lastActionAt = 0;
+    }
+
+    setUndoCount(history.length);
+    setSaveError('');
+    setSaveMessage('Undid the last flowsheet edit. Save to keep the restored state.');
+  }
+
+  function handleFlowsheetNameChange(value) {
+    if (value === flowsheetName) return;
+    pushUndoSnapshot('flowsheet-name');
+    setFlowsheetName(value);
+  }
 
   const requestConfirmation = useCallback((details) => {
     return new Promise((resolve) => {
@@ -492,12 +676,14 @@ function FlowEditor() {
       document.removeEventListener('keydown', handleConfirmationKeyDown);
   }, [confirmation, settleConfirmation]);
 
-  const currentPayloadKey = stableStringify(
-    toFlowsheetPayload(components, nodes, edges)
-  );
-  const blankDraftPayloadKey = stableStringify(
-    toFlowsheetPayload(initialComponents, [], [])
-  );
+  const currentPayloadKey = stableStringify({
+    name: flowsheetName.trim(),
+    flowsheet: toFlowsheetPayload(components, nodes, edges)
+  });
+  const blankDraftPayloadKey = stableStringify({
+    name: '',
+    flowsheet: toFlowsheetPayload(initialComponents, [], [])
+  });
 
   const hasUnsavedChanges =
     !savedId || currentPayloadKey !== savedPayloadKey;
@@ -517,11 +703,18 @@ function FlowEditor() {
     isDeleting ||
     isSolving ||
     isLoading;
+  const undoDisabled =
+    undoCount === 0 ||
+    isSaving ||
+    isUpdating ||
+    isDeleting ||
+    isSolving ||
+    isLoading;
 
   const solveButtonTitle = isSolving
     ? 'Solving the saved snapshot.'
     : !savedId
-      ? 'Create or load a flowsheet before solving.'
+      ? 'Save a named snapshot before solving this draft.'
       : hasUnsavedChanges
         ? 'Create a new snapshot before solving these edits.'
         : validationErrors.length > 0
@@ -530,152 +723,17 @@ function FlowEditor() {
             ? 'Wait for the current operation to finish.'
             : 'Solve this saved snapshot.';
 
-  const rawMoleFractions = components.map(
-    (_, index) =>
-      selectedNode?.data.params?.moleFractions?.[index] ?? ''
-  );
-
-  const selectedMoleFractions = rawMoleFractions.map((value) =>
-    value === '' ? NaN : Number(value)
-  );
-
-  const fractionTotal = selectedMoleFractions.reduce(
-    (total, fraction) => total + fraction,
-    0
-  );
-
-  const compositionIsValid =
-    rawMoleFractions.length > 0 &&
-    rawMoleFractions.every(
-      (value, index) =>
-        value !== '' &&
-        Number.isFinite(selectedMoleFractions[index]) &&
-        selectedMoleFractions[index] >= 0 &&
-        selectedMoleFractions[index] <= 1
-    ) &&
-    Math.abs(fractionTotal - 1) <= 1e-9;
-
-  const selectedSplitterOutputs =
-    selectedNode?.data.unitType === 'SPLITTER'
-      ? edges.filter((edge) => edge.source === selectedNode.id)
-      : [];
-
-  const selectedSplitFractions =
-    selectedNode?.data.params?.splitFractions ?? {};
-
-  const rawSplitFractions = selectedSplitterOutputs.map(
-    (edge) => selectedSplitFractions[edge.id] ?? ''
-  );
-
-  const splitFractionValues = rawSplitFractions.map((value) =>
-    value === '' ? NaN : Number(value)
-  );
-
-  const splitFractionTotal = splitFractionValues.reduce(
-    (sum, fraction) => sum + fraction,
-    0
-  );
-
-  const splitterIsValid =
-    selectedSplitterOutputs.length >= 2 &&
-    rawSplitFractions.every(
-      (value, index) =>
-        value !== '' &&
-        Number.isFinite(splitFractionValues[index]) &&
-        splitFractionValues[index] >= 0 &&
-        splitFractionValues[index] <= 1
-    ) &&
-    Math.abs(splitFractionTotal - 1) <= 1e-9;
-
-  const selectedSeparatorOutputs =
-    selectedNode?.data.unitType === 'SEPARATOR'
-      ? edges.filter((edge) => edge.source === selectedNode.id)
-      : [];
-
-  const selectedComponentRecovery =
-    selectedNode?.data.params?.componentRecoveryByOutlet ?? {};
-
-  const recoveryMatrix = components.map((_, componentIndex) =>
-    selectedSeparatorOutputs.map(
-      (edge) =>
-        selectedComponentRecovery[edge.id]?.[componentIndex] ?? ''
-    )
-  );
-
-  const numericRecoveryMatrix = recoveryMatrix.map((row) =>
-    row.map((value) => (value === '' ? NaN : Number(value)))
-  );
-
-  const recoveryTotals = numericRecoveryMatrix.map((row) =>
-    row.reduce((sum, recovery) => sum + recovery, 0)
-  );
-
-  const separatorIsValid =
-    selectedSeparatorOutputs.length >= 2 &&
-    recoveryMatrix.every((row, componentIndex) =>
-      row.every(
-        (value, outletIndex) =>
-          value !== '' &&
-          Number.isFinite(
-            numericRecoveryMatrix[componentIndex][outletIndex]
-          ) &&
-          numericRecoveryMatrix[componentIndex][outletIndex] >= 0 &&
-          numericRecoveryMatrix[componentIndex][outletIndex] <= 1
-      )
-    ) &&
-    recoveryTotals.every((total) => Math.abs(total - 1) <= 1e-9);
-
-  const separatorRecoverySummary = components
-    .map((component, index) => {
-      const total = recoveryTotals[index];
-      return `${component.name}: ${
-        Number.isFinite(total) ? total.toFixed(3) : '—'
-      }`;
-    })
-    .join(' · ');
-
-  const reactorParams = selectedNode?.data.params ?? {};
-  const storedReactorStoichiometry = Array.isArray(
-    reactorParams.stoichiometry
-  )
-    ? reactorParams.stoichiometry
-    : [];
-
-  const reactorCoefficientValues = components.map(
-    (_, index) => storedReactorStoichiometry[index] ?? ''
-  );
-
-  const reactorCoefficientNumbers = reactorCoefficientValues.map((value) =>
-    value === '' ? NaN : Number(value)
-  );
-
-  const reactorBasisIndex = components.findIndex(
-    (component) => component.id === reactorParams.basisComponent
-  );
-
-  const reactorBasisCoefficient =
-    reactorBasisIndex >= 0
-      ? reactorCoefficientNumbers[reactorBasisIndex]
-      : NaN;
-
-  const reactorConversion =
-    reactorParams.conversion === '' || reactorParams.conversion == null
-      ? NaN
-      : Number(reactorParams.conversion);
-
-  const reactorIsValid =
-    selectedNode?.data.unitType === 'REACTOR' &&
-    reactorBasisIndex >= 0 &&
-    storedReactorStoichiometry.length === components.length &&
-    reactorCoefficientValues.every(
-      (value, index) =>
-        value !== '' && Number.isFinite(reactorCoefficientNumbers[index])
-    ) &&
-    Number.isFinite(reactorBasisCoefficient) &&
-    reactorBasisCoefficient < 0 &&
-    Number.isFinite(reactorConversion) &&
-    reactorConversion >= 0 &&
-    reactorConversion <= 1;
+  const solveButtonHint = isSolving
+    ? 'Solving…'
+    : !savedId
+      ? 'Save a snapshot to solve'
+      : hasUnsavedChanges
+        ? 'Save changes to enable Solve'
+        : validationErrors.length > 0
+          ? 'Fix validation errors to solve'
+          : isLoading || isSaving || isUpdating || isDeleting
+            ? 'Waiting for the current action'
+            : 'Ready to solve';
 
   const onConnect = useCallback(
     (connection) => {
@@ -691,6 +749,7 @@ function FlowEditor() {
 
       if (duplicate) return;
 
+      pushUndoSnapshot();
       let suffix = edges.length + 1;
       let streamId =
         `S_${connection.source}_${connection.target}_${suffix}`;
@@ -700,6 +759,7 @@ function FlowEditor() {
         streamId =
           `S_${connection.source}_${connection.target}_${suffix}`;
       }
+      const displayName = nextStreamDisplayName(edges);
 
       const sourceNode = nodes.find(
         (node) => node.id === connection.source
@@ -773,20 +833,46 @@ function FlowEditor() {
       setSelectedEdgeId(null);
       setEdges((currentEdges) =>
         addEdge(
-          { ...connection, id: streamId, label: streamId },
+          {
+            ...connection,
+            id: streamId,
+            label: displayName,
+            data: { displayName }
+          },
           currentEdges
         )
       );
     },
-    [components, edges, nodes, setEdges, setNodes]
+    [components, edges, nodes, pushUndoSnapshot, setEdges, setNodes]
   );
 
-  function handleEdgesChange(changes) {
-    onEdgesChange(changes);
-
+  function handleNodesChange(changes) {
     const removedIds = changes
       .getByType('remove')
       .map((change) => change.id);
+
+    if (removedIds.length > 0) {
+      pushUndoSnapshot('reactflow-delete', 300);
+      if (removedIds.includes(selectedNodeId)) setSelectedNodeId(null);
+    }
+
+    onNodesChange(changes);
+  }
+
+  function handleNodeDragStart() {
+    pushUndoSnapshot();
+  }
+
+  function handleEdgesChange(changes) {
+    const removedIds = changes
+      .getByType('remove')
+      .map((change) => change.id);
+
+    if (removedIds.length > 0) {
+      pushUndoSnapshot('reactflow-delete', 300);
+    }
+
+    onEdgesChange(changes);
 
     if (removedIds.length === 0) return;
 
@@ -926,10 +1012,12 @@ function FlowEditor() {
       new EdgeChangeset([{ id: streamId, type: 'remove' }])
     );
     setSaveError('');
-    setSaveMessage(`Deleted stream ${streamId}. Save as a new snapshot to keep this change.`);
+    const displayName = selectedEdge.data?.displayName ?? streamId;
+    setSaveMessage(`Deleted stream ${displayName}. Save as a new snapshot to keep this change.`);
   }
 
-  function updateUnitParams(unitId, updateParams) {
+  function updateUnitParams(unitId, updateParams, coalesceKey) {
+    pushUndoSnapshot(coalesceKey);
     setNodes((currentNodes) =>
       currentNodes.map((node) =>
         node.id === unitId
@@ -998,6 +1086,7 @@ function FlowEditor() {
       }
     };
 
+    pushUndoSnapshot();
     setNodes((currentNodes) => [...currentNodes, newNode]);
     setSelectedEdgeId(null);
     setSelectedNodeId(id);
@@ -1006,6 +1095,7 @@ function FlowEditor() {
   function updateSelectedLabel(label) {
     if (!selectedNode) return;
 
+    pushUndoSnapshot(`unit-label:${selectedNode.id}`);
     setNodes((currentNodes) =>
       currentNodes.map((node) =>
         node.id === selectedNode.id
@@ -1030,7 +1120,7 @@ function FlowEditor() {
       }
 
       return { ...params, [field]: value };
-    });
+    }, `feed:${selectedNode.id}:${field}:${componentIndex ?? ''}`);
   }
 
   function updateSelectedSplitFraction(streamId, value) {
@@ -1042,7 +1132,7 @@ function FlowEditor() {
         ...(params.splitFractions ?? {}),
         [streamId]: value
       }
-    }));
+    }), `splitter:${selectedNode.id}:${streamId}`);
   }
 
   function updateSelectedSeparatorRecovery(
@@ -1069,7 +1159,7 @@ function FlowEditor() {
           [streamId]: currentVector
         }
       };
-    });
+    }, `separator:${selectedNode.id}:${streamId}:${componentIndex}`);
   }
 
   function updateSelectedReactorParam(field, value, componentIndex) {
@@ -1089,7 +1179,7 @@ function FlowEditor() {
       }
 
       return { ...params, [field]: value };
-    });
+    }, `reactor:${selectedNode.id}:${field}:${componentIndex ?? ''}`);
   }
 
   function addComponent() {
@@ -1104,6 +1194,7 @@ function FlowEditor() {
       name: `Component ${suffix}`
     };
 
+    pushUndoSnapshot();
     setComponents((currentComponents) => [
       ...currentComponents,
       newComponent
@@ -1186,6 +1277,7 @@ function FlowEditor() {
   }
 
   function renameComponent(componentId, name) {
+    pushUndoSnapshot(`component-name:${componentId}`);
     setComponents((currentComponents) =>
       currentComponents.map((component) =>
         component.id === componentId ? { ...component, name } : component
@@ -1201,6 +1293,7 @@ function FlowEditor() {
       (_, index) => index !== removeIndex
     );
 
+    pushUndoSnapshot();
     setComponents((currentComponents) =>
       currentComponents.filter((_, index) => index !== removeIndex)
     );
@@ -1346,7 +1439,7 @@ function FlowEditor() {
     }
   }, [theme]);
 
-  async function loadFlowsheet(idToLoad = loadId) {
+  async function loadFlowsheet(idToLoad) {
     const requestedId = String(idToLoad ?? '').trim();
     if (
       !requestedId ||
@@ -1431,30 +1524,44 @@ function FlowEditor() {
         };
       });
 
-      const loadedEdges = flowsheet.streams.map((stream) => ({
-        id: stream.id,
-        source: stream.fromUnitId,
-        target: stream.toUnitId,
-        label: stream.id
-      }));
+      const loadedEdges = flowsheet.streams.map((stream, index) => {
+        const displayName = `S${index + 1}`;
+        return {
+          id: stream.id,
+          source: stream.fromUnitId,
+          target: stream.toUnitId,
+          label: displayName,
+          data: { displayName }
+        };
+      });
 
       const id = responseBody.id ?? requestedId;
+      const loadedName =
+        typeof responseBody.name === 'string' && responseBody.name.trim()
+          ? responseBody.name.trim()
+          : `Flowsheet ${id.slice(0, 8)}`;
+      const loadedPayload = toFlowsheetPayload(
+        loadedComponents,
+        loadedNodes,
+        loadedEdges
+      );
 
+      clearUndoHistory();
       setComponents(loadedComponents);
       setNodes(loadedNodes);
       setEdges(loadedEdges);
+      setFlowsheetName(loadedName);
       setSavedPayloadKey(
-        stableStringify(
-          toFlowsheetPayload(loadedComponents, loadedNodes, loadedEdges)
-        )
+        stableStringify({ name: loadedName, flowsheet: loadedPayload })
       );
       setSelectedNodeId(null);
       setSelectedEdgeId(null);
       setSavedId(id);
-      setLoadId(id);
+      setSavedIsExample(Boolean(responseBody.example));
+      setIsPaletteOpen(false);
       setSolveResult(null);
       setSolveError('');
-      setSaveMessage(`Loaded flowsheet ${id}`);
+      setSaveMessage(`Loaded ${loadedName}`);
 
       requestAnimationFrame(() => fitView({ padding: 20 }));
     } catch (error) {
@@ -1493,14 +1600,16 @@ function FlowEditor() {
       if (!confirmed) return;
     }
 
+    clearUndoHistory();
     setNodes([]);
     setEdges([]);
     setComponents(initialComponents.map((component) => ({ ...component })));
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
     setSavedId('');
+    setSavedIsExample(false);
     setSavedPayloadKey('');
-    setLoadId('');
+    setFlowsheetName('');
     setSolveResult(null);
     setSolveError('');
     setSaveError('');
@@ -1510,6 +1619,7 @@ function FlowEditor() {
 
   async function createFlowsheet() {
     if (
+      !flowsheetName.trim() ||
       validationErrors.length > 0 ||
       isLoading ||
       isSaving ||
@@ -1524,13 +1634,14 @@ function FlowEditor() {
     setSaveMessage('');
     setSaveError('');
 
+    const name = flowsheetName.trim();
     const payload = toFlowsheetPayload(components, nodes, edges);
 
     try {
       const response = await fetch('/api/flowsheets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify({ name, flowsheet: payload })
       });
 
       const responseBody = await response.json().catch(() => null);
@@ -1555,14 +1666,17 @@ function FlowEditor() {
       }
 
       setSavedId(id);
-      setLoadId(id);
-      setSavedPayloadKey(stableStringify(payload));
+      setSavedIsExample(false);
+      setSavedPayloadKey(stableStringify({ name, flowsheet: payload }));
       setSolveResult(null);
       setSolveError('');
       setEdges((currentEdges) =>
-        currentEdges.map((edge) => ({ ...edge, label: edge.id }))
+        currentEdges.map((edge, index) => ({
+          ...edge,
+          label: displayNameForStream(edge, index)
+        }))
       );
-      setSaveMessage(`Created flowsheet ${id}`);
+      setSaveMessage(`Saved “${name}”`);
       void loadSavedFlowsheets();
     } catch (error) {
       setSaveError(
@@ -1576,6 +1690,7 @@ function FlowEditor() {
   async function updateFlowsheet() {
     if (
       !savedId ||
+      savedIsExample ||
       !hasUnsavedChanges ||
       validationErrors.length > 0 ||
       isLoading ||
@@ -1588,6 +1703,7 @@ function FlowEditor() {
     }
 
     const idToUpdate = savedId;
+    const name = flowsheetName.trim();
     const payload = toFlowsheetPayload(components, nodes, edges);
 
     setIsUpdating(true);
@@ -1600,7 +1716,7 @@ function FlowEditor() {
         {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
+          body: JSON.stringify({ name, flowsheet: payload })
         }
       );
 
@@ -1617,14 +1733,16 @@ function FlowEditor() {
 
       const updatedId = responseBody?.id ?? idToUpdate;
       setSavedId(updatedId);
-      setLoadId(updatedId);
-      setSavedPayloadKey(stableStringify(payload));
+      setSavedPayloadKey(stableStringify({ name, flowsheet: payload }));
       setSolveResult(null);
       setSolveError('');
       setEdges((currentEdges) =>
-        currentEdges.map((edge) => ({ ...edge, label: edge.id }))
+        currentEdges.map((edge, index) => ({
+          ...edge,
+          label: displayNameForStream(edge, index)
+        }))
       );
-      setSaveMessage(`Updated flowsheet ${updatedId}`);
+      setSaveMessage(`Updated “${name}”`);
       void loadSavedFlowsheets();
     } catch (error) {
       setSaveError(
@@ -1638,6 +1756,7 @@ function FlowEditor() {
   async function deleteSavedFlowsheet(id) {
     if (
       !id ||
+      savedFlowsheets.some((flow) => flow.id === id && flow.example) ||
       isLoading ||
       isSaving ||
       isUpdating ||
@@ -1648,12 +1767,14 @@ function FlowEditor() {
     }
 
     const isCurrentFlowsheet = id === savedId;
+    const targetName =
+      savedFlowsheets.find((flow) => flow.id === id)?.name ?? 'this flowsheet';
     const confirmed = await requestConfirmation({
       eyebrow: 'Saved library',
       title: 'Delete this flowsheet?',
       message: isCurrentFlowsheet
-        ? `Flowsheet ${id} will be permanently removed. The current canvas will remain as an unsaved draft. This cannot be undone.`
-        : `Flowsheet ${id} will be permanently removed from the saved library. This cannot be undone.`,
+        ? `“${targetName}” will be permanently removed. The current canvas will remain as an unsaved draft. This cannot be undone.`
+        : `“${targetName}” will be permanently removed from the saved library. This cannot be undone.`,
       confirmLabel: 'Delete flowsheet',
       tone: 'danger'
     });
@@ -1687,19 +1808,22 @@ function FlowEditor() {
 
       if (id === savedId) {
         setSavedId('');
-        setLoadId('');
+        setSavedIsExample(false);
         setSavedPayloadKey('');
         setSolveResult(null);
         setSolveError('');
         setEdges((currentEdges) =>
-          currentEdges.map((edge) => ({ ...edge, label: edge.id }))
+          currentEdges.map((edge, index) => ({
+            ...edge,
+            label: displayNameForStream(edge, index)
+          }))
         );
       }
 
       setSaveMessage(
         id === savedId
-          ? `Deleted flowsheet ${id}. The current canvas is now an unsaved draft.`
-          : `Deleted flowsheet ${id}`
+          ? `Deleted “${targetName}”. The current canvas is now an unsaved draft.`
+          : `Deleted “${targetName}”`
       );
     } catch (error) {
       setSaveError(
@@ -1735,6 +1859,7 @@ function FlowEditor() {
       }
 
       setSolveResult(responseBody);
+      setIsResultsVisible(true);
 
       const resultsById = new Map(
         (responseBody?.streams ?? []).map((stream) => [
@@ -1744,17 +1869,18 @@ function FlowEditor() {
       );
 
       setEdges((currentEdges) =>
-        currentEdges.map((edge) => {
+        currentEdges.map((edge, index) => {
           const result = resultsById.get(edge.id);
           if (!result) return edge;
 
           const flow = Number(result.totalFlow);
+          const displayName = displayNameForStream(edge, index);
 
           return {
             ...edge,
             label: Number.isFinite(flow)
-              ? `${flow.toFixed(2)} kmol/h`
-              : edge.id
+              ? `${displayName} · ${flow.toFixed(2)} kmol/h`
+              : displayName
           };
         })
       );
@@ -1767,888 +1893,257 @@ function FlowEditor() {
     }
   }
 
+  function exportSolveResultsCsv() {
+    if (!solveResult || !Array.isArray(solveResult.streams)) return;
+
+    const headers = [
+      'Stream',
+      'From unit',
+      'To unit',
+      'Total flow (kmol/h)',
+      ...components.map((component) => `${component.name} (kmol/h)`)
+    ];
+
+    const rows = solveResult.streams.map((stream, streamIndex) => {
+      const totalFlow = Number(stream.totalFlow);
+      const componentFlows = components.map((_, componentIndex) => {
+        const fraction = stream.moleFractions?.[componentIndex];
+        if (
+          fraction !== null &&
+          fraction !== undefined &&
+          fraction !== '' &&
+          Number.isFinite(Number(fraction))
+        ) {
+          return totalFlow * Number(fraction);
+        }
+        return totalFlow === 0 ? 0 : '';
+      });
+
+      return [
+        streamDisplayNames.get(stream.id) ?? `S${streamIndex + 1}`,
+        stream.fromUnitId,
+        stream.toUnitId,
+        totalFlow,
+        ...componentFlows
+      ];
+    });
+
+    const csv = [headers, ...rows]
+      .map((row) => row.map(csvCell).join(','))
+      .join('\r\n');
+    const blob = new Blob([`\uFEFF${csv}`], {
+      type: 'text/csv;charset=utf-8'
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `flowsheet-${savedId.slice(0, 8) || 'results'}-results.csv`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+
   return (
     <div className="app-shell" data-theme={theme}>
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-mark" aria-hidden="true">FS</div>
-          <div>
-            <strong>Process Flowsheet Simulator</strong>
-            <span>Steady-state material balances</span>
-          </div>
-        </div>
+      <FlowTopbar
+        theme={theme}
+        onToggleTheme={() => setTheme((currentTheme) =>
+          currentTheme === 'dark' ? 'light' : 'dark'
+        )}
+        isLoading={isLoading}
+        isSaving={isSaving}
+        isUpdating={isUpdating}
+        isDeleting={isDeleting}
+        isSolving={isSolving}
+        onNewBlank={createBlankFlowsheet}
+        flowsheetName={flowsheetName}
+        onFlowsheetNameChange={handleFlowsheetNameChange}
+        savedId={savedId}
+        savedIsExample={savedIsExample}
+        hasUnsavedChanges={hasUnsavedChanges}
+        validationErrors={validationErrors}
+        onCreateFlowsheet={createFlowsheet}
+        onUpdateFlowsheet={updateFlowsheet}
+        solveDisabled={solveDisabled}
+        solveButtonTitle={solveButtonTitle}
+        solveButtonHint={solveButtonHint}
+        onSolve={solveFlowsheet}
+      />
 
-        <div className="topbar-actions">
+      <div
+        className={[
+          'workspace',
+          !isPaletteVisible && 'is-palette-hidden',
+          !isInspectorVisible && 'is-inspector-hidden',
+          isResultsVisible && 'has-results'
+        ].filter(Boolean).join(' ')}
+        style={{
+          '--palette-width': `${paletteWidth}px`,
+          '--inspector-width': `${inspectorWidth}px`,
+          '--results-height': `${resultsHeight}px`
+        }}
+      >
+        {isPaletteOpen && (
           <button
-            className="blank-button"
+            className="mobile-drawer-backdrop"
             type="button"
-            onClick={createBlankFlowsheet}
-            disabled={
-              isLoading ||
-              isSaving ||
-              isUpdating ||
-              isDeleting ||
-              isSolving
-            }
-            title="Start a new blank flowsheet draft."
-          >
-            <span className="button-icon" aria-hidden="true">+</span>
-            <span>New blank</span>
-          </button>
+            aria-label="Close unit operations drawer"
+            onClick={() => setIsPaletteOpen(false)}
+          />
+        )}
 
-          <form
-            className="load-control"
-            onSubmit={(event) => {
-              event.preventDefault();
-              loadFlowsheet();
-            }}
-          >
-            <input
-              aria-label="Flowsheet ID to load"
-              placeholder="Load by flowsheet ID"
-              value={loadId}
-              onChange={(event) => setLoadId(event.target.value)}
-            />
-            <button
-              type="submit"
-              disabled={
-                !loadId.trim() ||
-                isLoading ||
-                isSaving ||
-                isUpdating ||
-                isDeleting ||
-                isSolving
-              }
-            >
-              {isLoading ? 'Loading…' : 'Load'}
-            </button>
-          </form>
+        <PalettePanel
+          isMobileOpen={isPaletteOpen}
+          onCloseMobile={() => setIsPaletteOpen(false)}
+          onHidePanel={() => setIsPaletteVisible(false)}
+          unitKinds={unitKinds}
+          onAddUnit={(kind) => {
+            addUnit(kind);
+            setIsPaletteOpen(false);
+          }}
+          components={components}
+          onAddComponent={addComponent}
+          onRenameComponent={renameComponent}
+          onRemoveComponent={removeComponent}
+          isLoadingList={isLoadingList}
+          listError={listError}
+          savedFlowsheets={savedFlowsheets}
+          onRefreshFlowsheets={loadSavedFlowsheets}
+          isLoading={isLoading}
+          isSaving={isSaving}
+          isUpdating={isUpdating}
+          isDeleting={isDeleting}
+          isSolving={isSolving}
+          savedId={savedId}
+          hasUnsavedChanges={hasUnsavedChanges}
+          onLoadFlowsheet={loadFlowsheet}
+          deletingFlowsheetId={deletingFlowsheetId}
+          onDeleteFlowsheet={deleteSavedFlowsheet}
+        />
 
-          <span
-            className={`saved-label ${
-              savedId && hasUnsavedChanges ? 'is-dirty' : ''
-            }`}
-            title={savedId || 'Current canvas is not saved yet'}
-          >
-            {!savedId
-              ? 'New draft'
-              : hasUnsavedChanges
-                ? 'Unsaved changes'
-                : `Saved · ${savedId.slice(0, 8)}`}
-          </span>
+        {isPaletteVisible && (
+          <WorkspaceResizeHandle
+            orientation="vertical"
+            side="left"
+            label="Resize unit operations panel"
+            controls="unit-palette-drawer"
+            value={paletteWidth}
+            minimum={200}
+            maximum={420}
+            onChange={setPaletteWidth}
+          />
+        )}
 
-          <button
-            className={`create-button ${isSaving ? 'is-busy' : ''}`}
-            type="button"
-            onClick={createFlowsheet}
-            disabled={
-              isSaving ||
-              isUpdating ||
-              isDeleting ||
-              isLoading ||
-              isSolving ||
-              validationErrors.length > 0 ||
-              Boolean(savedId && !hasUnsavedChanges)
-            }
-            title={
-              savedId && !hasUnsavedChanges
-                ? 'This snapshot is saved. Make an edit to create another snapshot.'
-                : 'Create a saved snapshot of the current flowsheet.'
-            }
-          >
-            {isSaving
-              ? 'Saving…'
-              : !savedId
-                ? 'Create snapshot'
-                : hasUnsavedChanges
-                  ? 'Save as new'
-                  : 'Saved'}
-          </button>
+        <CanvasWorkspace
+          canvasRef={canvasRef}
+          heroImage={heroImage}
+          nodes={nodes}
+          edges={edges}
+          onNodesChange={handleNodesChange}
+          onNodeDragStart={handleNodeDragStart}
+          onEdgesChange={handleEdgesChange}
+          onConnect={onConnect}
+          onNodeClick={(_, node) => {
+            setSelectedEdgeId(null);
+            setSelectedNodeId(node.id);
+          }}
+          onEdgeClick={(_, edge) => {
+            setSelectedNodeId(null);
+            setSelectedEdgeId(edge.id);
+          }}
+          onPaneClick={() => {
+            setSelectedNodeId(null);
+            setSelectedEdgeId(null);
+          }}
+          theme={theme}
+          fitView={fitView}
+          isPaletteOpen={isPaletteOpen}
+          isPaletteVisible={isPaletteVisible}
+          isInspectorVisible={isInspectorVisible}
+          isResultsVisible={isResultsVisible}
+          isWorkspaceSummaryVisible={isWorkspaceSummaryVisible}
+          canUndo={!undoDisabled}
+          onUndo={undoLastEdit}
+          onToggleWorkspaceSummary={() =>
+            setIsWorkspaceSummaryVisible((visible) => !visible)
+          }
+          onTogglePalettePanel={() => setIsPaletteVisible((visible) => !visible)}
+          onToggleMobilePalette={() => setIsPaletteOpen((open) => !open)}
+          onToggleInspector={() => setIsInspectorVisible((visible) => !visible)}
+          onToggleResults={() => setIsResultsVisible((visible) => !visible)}
+          onAddFeed={() => addUnit(unitKinds[0])}
+        />
 
-          {savedId && hasUnsavedChanges && (
-            <button
-              className="update-button"
-              type="button"
-              onClick={updateFlowsheet}
-              disabled={
-                isSaving ||
-                isUpdating ||
-                isDeleting ||
-                isLoading ||
-                isSolving ||
-                validationErrors.length > 0
-              }
-              title={
-                validationErrors.length > 0
-                  ? 'Fix validation errors before updating this saved flowsheet.'
-                  : 'Replace the currently saved flowsheet in place.'
-              }
-            >
-              {isUpdating ? 'Updating…' : 'Update saved'}
-            </button>
-          )}
+        {isInspectorVisible && (
+          <WorkspaceResizeHandle
+            orientation="vertical"
+            side="right"
+            label="Resize block properties panel"
+            controls="property-inspector"
+            value={inspectorWidth}
+            minimum={220}
+            maximum={420}
+            sizeDirection={-1}
+            onChange={setInspectorWidth}
+          />
+        )}
 
-          <button
-            className="solve-button"
-            type="button"
-            onClick={solveFlowsheet}
-            disabled={solveDisabled}
-            title={solveButtonTitle}
-          >
-            {isSolving ? 'Solving…' : 'Solve'}
-          </button>
-
-          <span className="toolbar-divider" aria-hidden="true" />
-
-          <button
-            className="theme-toggle"
-            type="button"
-            onClick={() => setTheme((currentTheme) =>
-              currentTheme === 'dark' ? 'light' : 'dark'
-            )}
-            aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
-            title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
-          >
-            {theme === 'dark' ? (
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <circle cx="12" cy="12" r="4" />
-                <path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42" />
-              </svg>
-            ) : (
-              <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M20.2 15.3A8.6 8.6 0 0 1 8.7 3.8 8.7 8.7 0 1 0 20.2 15.3Z" />
-              </svg>
-            )}
-            <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
-          </button>
-        </div>
-      </header>
-
-      <div className="workspace">
-        <aside className="sidebar palette">
-          <div className="panel-heading">
-            <span className="eyebrow">BUILD</span>
-            <h2>Unit operations</h2>
-            <p>Click a unit to add it to the canvas.</p>
-          </div>
-
-          <div className="unit-list">
-            {unitKinds.map((kind) => (
-              <button
-                className="unit-button"
-                key={kind.type}
-                type="button"
-                onClick={() => addUnit(kind)}
-              >
-                <span
-                  className={`unit-symbol symbol-${kind.type.toLowerCase()}`}
-                >
-                  {kind.symbol}
-                </span>
-                <span className="unit-copy">
-                  <strong>{kind.title}</strong>
-                  <small>{kind.hint}</small>
-                </span>
-                <span className="unit-add">+</span>
-              </button>
-            ))}
-          </div>
-
-          <section className="components-panel">
-            <div className="components-panel-heading">
-              <div>
-                <span className="eyebrow">FLOWSHEET</span>
-                <h3>Components</h3>
-              </div>
-              <button
-                className="add-component-button"
-                type="button"
-                onClick={addComponent}
-              >
-                + Add
-              </button>
-            </div>
-
-            <p className="components-help">
-              Add, rename, or remove compounds. Removing one also updates the
-              related feed, reactor, and separator data.
-            </p>
-
-            <div className="component-list">
-              {components.map((component, index) => (
-                <div className="component-row" key={component.id}>
-                  <span className="component-code">{component.id}</span>
-                  <input
-                    value={component.name}
-                    aria-label={`Name for component ${component.id}`}
-                    onChange={(event) =>
-                      renameComponent(component.id, event.target.value)
-                    }
-                  />
-                  <button
-                    className="remove-component-button"
-                    type="button"
-                    title={`Delete component ${component.id}`}
-                    aria-label={`Delete component ${component.id}`}
-                    disabled={components.length <= 1}
-                    onClick={() => removeComponent(index)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <section className="saved-flowsheets-panel">
-            <div className="saved-flowsheets-heading">
-              <div>
-                <span className="eyebrow">LIBRARY</span>
-                <h3>Saved flowsheets</h3>
-              </div>
-
-              <button
-                className="refresh-flowsheets-button"
-                type="button"
-                onClick={loadSavedFlowsheets}
-                disabled={isLoadingList}
-                aria-label="Refresh saved flowsheets"
-                title="Refresh"
-              >
-                {isLoadingList ? '…' : '↻'}
-              </button>
-            </div>
-
-            {listError && (
-              <p className="saved-flowsheets-error" role="alert">
-                {listError}
-              </p>
-            )}
-
-            {isLoadingList && savedFlowsheets.length === 0 ? (
-              <p className="saved-flowsheets-empty">Loading…</p>
-            ) : savedFlowsheets.length === 0 ? (
-              <p className="saved-flowsheets-empty">No saved flowsheets yet.</p>
-            ) : (
-              <div className="saved-flowsheet-list">
-                {savedFlowsheets.map((flow) => (
-                  <div className="saved-flowsheet-row" key={flow.id}>
-                    <button
-                      className={`saved-flowsheet-item ${
-                        flow.id === savedId ? 'is-current' : ''
-                      }`}
-                      type="button"
-                      title={flow.id}
-                      disabled={
-                        isLoading ||
-                        isSaving ||
-                        isUpdating ||
-                        isDeleting ||
-                        isSolving
-                      }
-                      onClick={() => loadFlowsheet(flow.id)}
-                    >
-                      <strong>{flow.id.slice(0, 8)}</strong>
-                      <small>
-                        {flow.createdAt
-                          ? new Date(flow.createdAt).toLocaleString()
-                          : 'Date unavailable'}
-                      </small>
-                      {flow.id === savedId && (
-                        <span className="current-flow-tag">
-                          {hasUnsavedChanges ? 'Edited' : 'Current'}
-                        </span>
-                      )}
-                    </button>
-                    <button
-                      className="delete-saved-flowsheet-button"
-                      type="button"
-                      aria-label={`Delete saved flowsheet ${flow.id}`}
-                      title={`Delete saved flowsheet ${flow.id}`}
-                      disabled={
-                        isLoading ||
-                        isSaving ||
-                        isUpdating ||
-                        isDeleting ||
-                        isSolving
-                      }
-                      onClick={() => deleteSavedFlowsheet(flow.id)}
-                    >
-                      {deletingFlowsheetId === flow.id ? '…' : '×'}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </aside>
-
-        <main className="canvas" ref={canvasRef}>
-          <ReactFlow
+        {isInspectorVisible && (
+          <PropertyInspector
+            selectedNode={selectedNode}
+            selectedEdge={selectedEdge}
+            components={components}
             nodes={nodes}
             edges={edges}
-            forceColorMode={theme}
-            deleteKeyCode={['Backspace', 'Delete']}
-            onNodesChange={onNodesChange}
-            onEdgesChange={handleEdgesChange}
-            onConnect={onConnect}
-            onNodeClick={(_, node) => {
-              setSelectedEdgeId(null);
-              setSelectedNodeId(node.id);
-            }}
-            onEdgeClick={(_, edge) => {
-              setSelectedNodeId(null);
-              setSelectedEdgeId(edge.id);
-            }}
-            onPaneClick={() => {
-              setSelectedNodeId(null);
-              setSelectedEdgeId(null);
-            }}
-            fitView
-          >
-            <Background gap={24} size={1} color="var(--canvas-dot)" />
-            <MiniMap />
-            <Controls />
-          </ReactFlow>
+            flowsheetName={flowsheetName}
+            savedId={savedId}
+            savedIsExample={savedIsExample}
+            hasUnsavedChanges={hasUnsavedChanges}
+            solveResult={solveResult}
+            streamDisplayNames={streamDisplayNames}
+            onUpdateSelectedLabel={updateSelectedLabel}
+            onUpdateSelectedFeedParam={updateSelectedFeedParam}
+            onUpdateSelectedSplitFraction={updateSelectedSplitFraction}
+            onUpdateSelectedSeparatorRecovery={updateSelectedSeparatorRecovery}
+            onUpdateSelectedReactorParam={updateSelectedReactorParam}
+            onDeleteSelectedStream={deleteSelectedStream}
+            onHidePanel={() => setIsInspectorVisible(false)}
+            isLoading={isLoading}
+            isSaving={isSaving}
+            isUpdating={isUpdating}
+            isDeleting={isDeleting}
+            isSolving={isSolving}
+            saveMessage={saveMessage}
+            saveError={saveError}
+            solveError={solveError}
+            validationErrors={validationErrors}
+          />
+        )}
 
-          <div className="canvas-toolbar">
-            <div className="canvas-workspace-title">
-              <span className="canvas-status-dot" aria-hidden="true" />
-              <div className="canvas-title-copy">
-                <strong>Flowsheet workspace</strong>
-                <small>
-                  {nodes.length} unit{nodes.length === 1 ? '' : 's'}
-                  {' · '}
-                  {edges.length} stream{edges.length === 1 ? '' : 's'}
-                </small>
-              </div>
-            </div>
-            <button
-              className="fit-view-button"
-              type="button"
-              onClick={() => fitView({ padding: 0.18, duration: 240 })}
-              disabled={nodes.length === 0}
-              title="Fit all unit operations into view"
-            >
-              Fit view
-            </button>
-          </div>
+        {isResultsVisible && (
+          <WorkspaceResizeHandle
+            orientation="horizontal"
+            label="Resize results panel"
+            controls="results-panel"
+            value={resultsHeight}
+            minimum={160}
+            maximum={500}
+            sizeDirection={-1}
+            onChange={setResultsHeight}
+          />
+        )}
 
-          {nodes.length === 0 && (
-            <div className="empty-canvas-state">
-              <div className="empty-canvas-card">
-                <div className="empty-canvas-art">
-                  <img src={heroImage} alt="" />
-                </div>
-                <div className="empty-canvas-copy">
-                  <span className="eyebrow">NEW DRAFT</span>
-                  <h2>Start with a blank slate</h2>
-                  <p>
-                    Add unit operations from the left panel, then connect their
-                    ports to build your process.
-                  </p>
-                  <button
-                    className="empty-add-feed-button"
-                    type="button"
-                    onClick={() => addUnit(unitKinds[0])}
-                  >
-                    <span aria-hidden="true">+</span>
-                    Add a feed
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </main>
-
-        <aside className="sidebar inspector">
-          <div className="panel-heading">
-            <span className="eyebrow">CONFIGURE</span>
-            <h2>
-              {selectedEdge && !selectedNode
-                ? 'Stream properties'
-                : 'Block properties'}
-            </h2>
-            <p>
-              {selectedEdge && !selectedNode
-                ? 'Inspect or delete the selected stream.'
-                : 'Select a block or stream on the canvas.'}
-            </p>
-          </div>
-
-          {selectedNode ? (
-            <div className="property-form">
-              <div className="selected-block">
-                <span className="selected-dot" />
-                <div>
-                  <strong>{selectedNode.id}</strong>
-                  <small>Selected block</small>
-                </div>
-              </div>
-
-              <label className="field-label" htmlFor="node-label">
-                Display label
-              </label>
-              <input
-                className="text-input"
-                id="node-label"
-                value={selectedNode.data.label ?? ''}
-                onChange={(event) => updateSelectedLabel(event.target.value)}
-              />
-
-              <div className="read-only-field">
-                <span>Unit type</span>
-                <code>{selectedNode.data.unitType ?? 'CUSTOM'}</code>
-              </div>
-
-              <div className="read-only-field">
-                <span>Node ID</span>
-                <code>{selectedNode.id}</code>
-              </div>
-
-              {selectedNode.data.unitType === 'FEED' && (
-                <div className="feed-fields">
-                  <div className="feed-heading">
-                    <strong>Feed conditions</strong>
-                    <span>
-                      {components.length} component
-                      {components.length === 1 ? '' : 's'} · edit in the left
-                      panel
-                    </span>
-                  </div>
-
-                  <label
-                    className="feed-field"
-                    htmlFor={`flow-${selectedNode.id}`}
-                  >
-                    <span>Total flow (kmol/h)</span>
-                    <input
-                      className="feed-number-input"
-                      id={`flow-${selectedNode.id}`}
-                      type="number"
-                      min="0"
-                      step="any"
-                      value={selectedNode.data.params?.totalFlow ?? ''}
-                      onChange={(event) => {
-                        const rawValue = event.target.value;
-                        updateSelectedFeedParam(
-                          'totalFlow',
-                          rawValue === '' ? '' : Number(rawValue)
-                        );
-                      }}
-                    />
-                  </label>
-
-                  <div className="feed-composition">
-                    {components.map((component, index) => (
-                      <label
-                        className="feed-field"
-                        htmlFor={`fraction-${selectedNode.id}-${component.id}`}
-                        key={component.id}
-                      >
-                        <span>{component.name} fraction</span>
-                        <input
-                          className="feed-number-input"
-                          id={`fraction-${selectedNode.id}-${component.id}`}
-                          type="number"
-                          min="0"
-                          max="1"
-                          step="any"
-                          value={
-                            selectedNode.data.params?.moleFractions?.[index] ??
-                            ''
-                          }
-                          onChange={(event) => {
-                            const rawValue = event.target.value;
-                            updateSelectedFeedParam(
-                              'moleFractions',
-                              rawValue === '' ? '' : Number(rawValue),
-                              index
-                            );
-                          }}
-                        />
-                      </label>
-                    ))}
-                  </div>
-
-                  <div
-                    className={`composition-status ${
-                      compositionIsValid ? 'is-valid' : 'is-invalid'
-                    }`}
-                  >
-                    {compositionIsValid
-                      ? `Fractions sum to ${fractionTotal.toFixed(3)}`
-                      : `Fractions sum to ${fractionTotal.toFixed(3)}; values must be between 0 and 1 and sum to 1.`}
-                  </div>
-                </div>
-              )}
-
-              {selectedNode.data.unitType === 'SPLITTER' && (
-                <div className="splitter-fields">
-                  <div className="feed-heading">
-                    <strong>Outlet split fractions</strong>
-                    <span>Each fraction is part of the inlet flow.</span>
-                  </div>
-
-                  {selectedSplitterOutputs.length > 0 && (
-                    <div className="splitter-output-list">
-                      {selectedSplitterOutputs.map((edge) => (
-                        <label className="splitter-output-row" key={edge.id}>
-                          <span>{edge.id}</span>
-                          <input
-                            className="feed-number-input"
-                            type="number"
-                            min="0"
-                            max="1"
-                            step="any"
-                            value={selectedSplitFractions[edge.id] ?? ''}
-                            onChange={(event) => {
-                              const rawValue = event.target.value;
-                              updateSelectedSplitFraction(
-                                edge.id,
-                                rawValue === '' ? '' : Number(rawValue)
-                              );
-                            }}
-                          />
-                        </label>
-                      ))}
-                    </div>
-                  )}
-
-                  <div
-                    className={`composition-status ${
-                      splitterIsValid ? 'is-valid' : 'is-invalid'
-                    }`}
-                  >
-                    {selectedSplitterOutputs.length < 2
-                      ? `Connect at least 2 outlet streams (${selectedSplitterOutputs.length} connected).`
-                      : splitterIsValid
-                        ? `Fractions sum to ${splitFractionTotal.toFixed(6)}`
-                        : `Fractions sum to ${splitFractionTotal.toFixed(6)}; they must be between 0 and 1 and sum to 1.`}
-                  </div>
-                </div>
-              )}
-
-              {selectedNode.data.unitType === 'SEPARATOR' && (
-                <div className="separator-fields">
-                  <div className="feed-heading">
-                    <strong>Component recovery by outlet</strong>
-                    <span>
-                      Each component’s recoveries across outlets must sum to 1.
-                    </span>
-                  </div>
-
-                  {selectedSeparatorOutputs.length > 0 && (
-                    <div className="separator-output-list">
-                      {selectedSeparatorOutputs.map((edge) => (
-                        <div
-                          className="separator-output-card"
-                          key={edge.id}
-                        >
-                          <strong>{edge.id}</strong>
-
-                          <div className="separator-recovery-list">
-                            {components.map((component, index) => (
-                              <label
-                                className="separator-recovery-row"
-                                htmlFor={`recovery-${selectedNode.id}-${edge.id}-${component.id}`}
-                                key={component.id}
-                              >
-                                <span>{component.name}</span>
-                                <input
-                                  className="feed-number-input"
-                                  id={`recovery-${selectedNode.id}-${edge.id}-${component.id}`}
-                                  type="number"
-                                  min="0"
-                                  max="1"
-                                  step="any"
-                                  value={
-                                    selectedComponentRecovery[edge.id]?.[
-                                      index
-                                    ] ?? ''
-                                  }
-                                  onChange={(event) => {
-                                    const rawValue = event.target.value;
-                                    updateSelectedSeparatorRecovery(
-                                      edge.id,
-                                      index,
-                                      rawValue === ''
-                                        ? ''
-                                        : Number(rawValue)
-                                    );
-                                  }}
-                                />
-                              </label>
-                            ))}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <div
-                    className={`composition-status ${
-                      separatorIsValid ? 'is-valid' : 'is-invalid'
-                    }`}
-                  >
-                    {selectedSeparatorOutputs.length < 2
-                      ? `Connect at least 2 outlet streams (${selectedSeparatorOutputs.length} connected).`
-                      : separatorIsValid
-                        ? 'Recoveries sum to 1 for every component.'
-                        : `Recovery totals — ${separatorRecoverySummary}. Each must equal 1.`}
-                  </div>
-                </div>
-              )}
-
-              {selectedNode.data.unitType === 'REACTOR' && (
-                <div className="reactor-fields">
-                  <div className="feed-heading">
-                    <strong>Reaction configuration</strong>
-                    <span>
-                      Reactants use negative coefficients; products use
-                      positive ones.
-                    </span>
-                  </div>
-
-                  <label
-                    className="feed-field"
-                    htmlFor={`basis-${selectedNode.id}`}
-                  >
-                    <span>Basis reactant</span>
-                    <select
-                      className="text-input"
-                      id={`basis-${selectedNode.id}`}
-                      value={
-                        selectedNode.data.params?.basisComponent ?? ''
-                      }
-                      onChange={(event) =>
-                        updateSelectedReactorParam(
-                          'basisComponent',
-                          event.target.value
-                        )
-                      }
-                    >
-                      <option value="">Select component</option>
-                      {components.map((component) => (
-                        <option key={component.id} value={component.id}>
-                          {component.name} ({component.id})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label
-                    className="feed-field"
-                    htmlFor={`conversion-${selectedNode.id}`}
-                  >
-                    <span>Conversion (%)</span>
-                    <input
-                      className="feed-number-input"
-                      id={`conversion-${selectedNode.id}`}
-                      type="number"
-                      min="0"
-                      max="100"
-                      step="any"
-                      value={
-                        selectedNode.data.params?.conversion == null ||
-                        selectedNode.data.params?.conversion === ''
-                          ? ''
-                          : Number(
-                              selectedNode.data.params.conversion
-                            ) * 100
-                      }
-                      onChange={(event) => {
-                        const rawValue = event.target.value;
-                        updateSelectedReactorParam(
-                          'conversion',
-                          rawValue === ''
-                            ? ''
-                            : Number(rawValue) / 100
-                        );
-                      }}
-                    />
-                  </label>
-
-                  <div className="reactor-stoichiometry-list">
-                    {components.map((component, index) => (
-                      <label
-                        className="feed-field"
-                        htmlFor={`stoich-${selectedNode.id}-${component.id}`}
-                        key={component.id}
-                      >
-                        <span>{component.name} coefficient</span>
-                        <input
-                          className="feed-number-input"
-                          id={`stoich-${selectedNode.id}-${component.id}`}
-                          type="number"
-                          step="any"
-                          value={reactorCoefficientValues[index] ?? ''}
-                          onChange={(event) => {
-                            const rawValue = event.target.value;
-                            updateSelectedReactorParam(
-                              'stoichiometry',
-                              rawValue === '' ? '' : Number(rawValue),
-                              index
-                            );
-                          }}
-                        />
-                      </label>
-                    ))}
-                  </div>
-
-                  <div
-                    className={`composition-status ${
-                      reactorIsValid ? 'is-valid' : 'is-invalid'
-                    }`}
-                  >
-                    {reactorIsValid
-                      ? `Basis coefficient is negative; conversion is ${(reactorConversion * 100).toFixed(1)}%.`
-                      : 'Choose a basis component with a negative coefficient, and enter a conversion from 0 to 100%.'}
-                  </div>
-                </div>
-              )}
-
-              <div className="inspector-note">
-                Model changes require a new snapshot before solving. Canvas
-                positions and display labels are local to this editor.
-              </div>
-            </div>
-          ) : selectedEdge ? (
-            <div className="property-form">
-              <div className="selected-block">
-                <span className="selected-dot stream-dot" />
-                <div>
-                  <strong>{selectedEdge.id}</strong>
-                  <small>Selected stream</small>
-                </div>
-              </div>
-
-              <div className="read-only-field">
-                <span>From unit</span>
-                <code>{selectedEdge.source}</code>
-              </div>
-
-              <div className="read-only-field">
-                <span>To unit</span>
-                <code>{selectedEdge.target}</code>
-              </div>
-
-              <button
-                className="danger-button"
-                type="button"
-                onClick={deleteSelectedStream}
-                disabled={
-                  isLoading ||
-                  isSaving ||
-                  isUpdating ||
-                  isDeleting ||
-                  isSolving
-                }
-              >
-                Delete stream
-              </button>
-
-              <div className="inspector-note">
-                You can also select a stream and press Delete or Backspace.
-                Removing a stream updates splitter or separator outlet settings.
-                Save as a new snapshot to keep this change.
-              </div>
-            </div>
-          ) : (
-            <div className="empty-inspector">
-              <div className="empty-icon">◇</div>
-              <strong>Nothing selected</strong>
-              <p>
-                Select a block to edit it, or click a stream line to inspect
-                and delete that stream.
-              </p>
-            </div>
-          )}
-
-          {(saveMessage || saveError) && (
-            <div
-              className={`api-feedback ${saveError ? 'is-error' : ''}`}
-              role={saveError ? 'alert' : 'status'}
-            >
-              {saveError || saveMessage}
-            </div>
-          )}
-
-          {solveError && (
-            <div className="api-feedback is-error" role="alert">
-              {solveError}
-            </div>
-          )}
-
-          {validationErrors.length > 0 && (
-            <div className="validation-summary" role="alert">
-              <strong>Fix the flowsheet structure before saving</strong>
-              <ul>
-                {validationErrors.map((error, index) => (
-                  <li key={`${index}-${error}`}>{error}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {solveResult && (
-            <section className="solve-results">
-              <div className="solve-results-heading">
-                <h3>Latest solve result</h3>
-                <span className="solve-status">{solveResult.status}</span>
-              </div>
-
-              {hasUnsavedChanges && (
-                <div className="stale-results-note">
-                  These results are from the previous saved snapshot. Save the
-                  edits before solving again.
-                </div>
-              )}
-
-              <div className="stream-result-list">
-                {Array.isArray(solveResult.streams) &&
-                  solveResult.streams.map((stream) => (
-                    <article className="stream-result-card" key={stream.id}>
-                      <div className="stream-result-top">
-                        <strong>{stream.id}</strong>
-                        <span>
-                          {stream.fromUnitId} → {stream.toUnitId}
-                        </span>
-                      </div>
-
-                      <div className="stream-result-flow">
-                        {Number(stream.totalFlow).toFixed(2)}
-                        <span> kmol/h</span>
-                      </div>
-
-                      {Array.isArray(stream.moleFractions) ? (
-                        <div className="stream-fractions">
-                          {stream.moleFractions.map((fraction, index) => (
-                            <span
-                              className="fraction-chip"
-                              key={`${stream.id}-${index}`}
-                            >
-                              {components[index]?.name ?? `x${index + 1}`}:{' '}
-                              {Number(fraction).toFixed(3)}
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="composition-empty">
-                          Composition unavailable for zero flow.
-                        </div>
-                      )}
-                    </article>
-                  ))}
-              </div>
-
-              <details className="raw-response">
-                <summary>Show raw response</summary>
-                <pre>{JSON.stringify(solveResult, null, 2)}</pre>
-              </details>
-            </section>
-          )}
-        </aside>
+        {isResultsVisible && (
+          <ResultsPanel
+            solveResult={solveResult}
+            components={components}
+            streamDisplayNames={streamDisplayNames}
+            hasUnsavedChanges={hasUnsavedChanges}
+            onExportCsv={exportSolveResultsCsv}
+            onClose={() => setIsResultsVisible(false)}
+          />
+        )}
       </div>
 
       {confirmation && (

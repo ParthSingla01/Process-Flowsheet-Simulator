@@ -26,13 +26,17 @@ public class PostgresFlowsheetRepository {
         this.objectMapper = objectMapper;
     }
 
-    public String save(Flowsheet flowsheet) {
+    public String save(String name, Flowsheet flowsheet) {
         UUID id = UUID.randomUUID();
         String json = serialize(flowsheet);
 
         jdbcTemplate.update(
-                "INSERT INTO flowsheets (id, flowsheet) VALUES (?, CAST(? AS jsonb))",
+                """
+                INSERT INTO flowsheets (id, name, flowsheet)
+                VALUES (?, ?, CAST(? AS jsonb))
+                """,
                 id,
+                name,
                 json
         );
 
@@ -40,28 +44,34 @@ public class PostgresFlowsheetRepository {
     }
 
     /**
-     * Replaces the stored flowsheet JSON without changing its ID or created_at.
+     * Replaces a public saved flowsheet without changing its ID or
+     * created_at. Example records are intentionally immutable.
      *
-     * @return true if a saved flowsheet with this ID was updated
+     * @return true if a non-example flowsheet with this ID was updated
      */
-    public boolean update(String id, Flowsheet flowsheet) {
+    public boolean update(String id, String name, Flowsheet flowsheet) {
         UUID uuid = parseId(id);
         String json = serialize(flowsheet);
 
         return jdbcTemplate.update(
-                "UPDATE flowsheets SET flowsheet = CAST(? AS jsonb) WHERE id = ?",
+                """
+                UPDATE flowsheets
+                SET name = ?, flowsheet = CAST(? AS jsonb)
+                WHERE id = ? AND is_example = FALSE
+                """,
+                name,
                 json,
                 uuid
         ) > 0;
     }
 
     /**
-     * @return true if a saved flowsheet with this ID was deleted
+     * @return true if a non-example public flowsheet with this ID was deleted
      */
     public boolean deleteById(String id) {
         UUID uuid = parseId(id);
         return jdbcTemplate.update(
-                "DELETE FROM flowsheets WHERE id = ?",
+                "DELETE FROM flowsheets WHERE id = ? AND is_example = FALSE",
                 uuid
         ) > 0;
     }
@@ -69,34 +79,43 @@ public class PostgresFlowsheetRepository {
     public List<FlowsheetSummary> findAll() {
         return jdbcTemplate.query(
                 """
-                SELECT id, created_at
+                SELECT id, name, created_at, is_example
                 FROM flowsheets
-                ORDER BY created_at DESC, id DESC
+                ORDER BY is_example DESC, name ASC, created_at DESC, id DESC
                 """,
                 (resultSet, rowNumber) -> new FlowsheetSummary(
                         resultSet.getObject("id", UUID.class).toString(),
-                        resultSet.getObject("created_at", OffsetDateTime.class)
+                        resultSet.getString("name"),
+                        resultSet.getObject("created_at", OffsetDateTime.class),
+                        resultSet.getBoolean("is_example")
                 )
         );
     }
 
-    public Optional<Flowsheet> findById(String id) {
+    public Optional<StoredFlowsheet> findById(String id) {
         UUID uuid = parseId(id);
 
-        List<String> jsonRows = jdbcTemplate.query(
-                "SELECT flowsheet::text FROM flowsheets WHERE id = ?",
-                (resultSet, rowNumber) -> resultSet.getString(1),
+        List<StoredFlowsheet> rows = jdbcTemplate.query(
+                """
+                SELECT id, name, is_example, flowsheet::text AS flowsheet_json
+                FROM flowsheets
+                WHERE id = ?
+                """,
+                (resultSet, rowNumber) -> new StoredFlowsheet(
+                        resultSet.getObject("id", UUID.class).toString(),
+                        resultSet.getString("name"),
+                        resultSet.getBoolean("is_example"),
+                        deserialize(resultSet.getString("flowsheet_json"))
+                ),
                 uuid
         );
 
-        if (jsonRows.isEmpty()) {
-            return Optional.empty();
-        }
+        return rows.stream().findFirst();
+    }
 
+    private Flowsheet deserialize(String json) {
         try {
-            return Optional.of(
-                    objectMapper.readValue(jsonRows.get(0), Flowsheet.class)
-            );
+            return objectMapper.readValue(json, Flowsheet.class);
         } catch (JsonProcessingException exception) {
             throw new IllegalStateException("Could not deserialize flowsheet", exception);
         }

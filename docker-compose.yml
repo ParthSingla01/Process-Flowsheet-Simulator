@@ -27,6 +27,9 @@ services:
       DB_USERNAME: "${POSTGRES_USER:-flowsheet}"
       DB_PASSWORD: "${POSTGRES_PASSWORD:-flowsheet_dev}"
       PORT: "8080"
+      FLOWSHEET_ADMIN_USERNAME: "${FLOWSHEET_ADMIN_USERNAME:-owner}"
+      FLOWSHEET_ADMIN_PASSWORD: "${FLOWSHEET_ADMIN_PASSWORD:-flowsheet-local-owner}"
+      SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-false}"
       TZ: UTC
     ports:
       - "${API_PORT:-8081}:8080"
