@@ -1,3 +1,7 @@
+import { useState } from 'react';
+
+import ResultsChart from './ResultsChart.jsx';
+
 function formatFlow(value) {
   return Number.isFinite(value) ? value.toFixed(3) : '—';
 }
@@ -23,6 +27,8 @@ export default function ResultsPanel({
   onExportCsv,
   onClose
 }) {
+  const [activeView, setActiveView] = useState('chart');
+  const [chartMetric, setChartMetric] = useState('total');
   const streams = Array.isArray(solveResult?.streams)
     ? solveResult.streams
     : [];
@@ -59,6 +65,26 @@ export default function ResultsPanel({
         </div>
         <div className="results-header-actions">
           {solveResult && (
+            <div className="results-view-switcher" role="group" aria-label="Results display">
+              <button
+                className="results-view-button"
+                type="button"
+                aria-pressed={activeView === 'chart'}
+                onClick={() => setActiveView('chart')}
+              >
+                Graph
+              </button>
+              <button
+                className="results-view-button"
+                type="button"
+                aria-pressed={activeView === 'table'}
+                onClick={() => setActiveView('table')}
+              >
+                Table
+              </button>
+            </div>
+          )}
+          {solveResult && (
             <button
               className="csv-export-button"
               type="button"
@@ -93,48 +119,76 @@ export default function ResultsPanel({
             </div>
           )}
 
-          <div className="results-table-scroll">
-            <table className="results-table">
-              <thead>
-                <tr>
-                  <th scope="col">Stream</th>
-                  <th scope="col">From</th>
-                  <th scope="col">To</th>
-                  <th scope="col" className="numeric-cell">Total kmol/h</th>
-                  {components.map((component) => (
-                    <th scope="col" className="numeric-cell" key={component.id}>
-                      {component.name} kmol/h
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {streams.map((stream, index) => {
-                  const totalFlow = Number(stream.totalFlow);
-                  const displayName =
-                    streamDisplayNames.get(stream.id) ?? `S${index + 1}`;
-
-                  return (
-                    <tr key={stream.id}>
-                      <th scope="row" className="stream-name-cell">
-                        {displayName}
+          {activeView === 'chart' ? (
+            <div className="results-chart-section">
+              <div className="results-chart-toolbar">
+                <label className="results-chart-metric-control" htmlFor="results-chart-metric">
+                  <span>Plot</span>
+                  <select
+                    id="results-chart-metric"
+                    value={chartMetric}
+                    onChange={(event) => setChartMetric(event.target.value)}
+                  >
+                    <option value="total">Total flow</option>
+                    <option value="components">Component flow</option>
+                    <option value="composition">Mole fraction</option>
+                  </select>
+                </label>
+                <span className="results-chart-stream-count">
+                  {streams.length} stream{streams.length === 1 ? '' : 's'}
+                </span>
+              </div>
+              <ResultsChart
+                streams={streams}
+                components={components}
+                streamDisplayNames={streamDisplayNames}
+                metric={chartMetric}
+              />
+            </div>
+          ) : (
+            <div className="results-table-scroll">
+              <table className="results-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Stream</th>
+                    <th scope="col">From</th>
+                    <th scope="col">To</th>
+                    <th scope="col" className="numeric-cell">Total kmol/h</th>
+                    {components.map((component) => (
+                      <th scope="col" className="numeric-cell" key={component.id}>
+                        {component.name} kmol/h
                       </th>
-                      <td>{stream.fromUnitId}</td>
-                      <td>{stream.toUnitId}</td>
-                      <td className="numeric-cell">{formatFlow(totalFlow)}</td>
-                      {components.map((component, componentIndex) => (
-                        <td className="numeric-cell" key={component.id}>
-                          {formatFlow(
-                            componentFlow(stream, totalFlow, componentIndex)
-                          )}
-                        </td>
-                      ))}
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {streams.map((stream, index) => {
+                    const totalFlow = Number(stream.totalFlow);
+                    const displayName =
+                      streamDisplayNames.get(stream.id) ?? `S${index + 1}`;
+
+                    return (
+                      <tr key={stream.id}>
+                        <th scope="row" className="stream-name-cell">
+                          {displayName}
+                        </th>
+                        <td>{stream.fromUnitId}</td>
+                        <td>{stream.toUnitId}</td>
+                        <td className="numeric-cell">{formatFlow(totalFlow)}</td>
+                        {components.map((component, componentIndex) => (
+                          <td className="numeric-cell" key={component.id}>
+                            {formatFlow(
+                              componentFlow(stream, totalFlow, componentIndex)
+                            )}
+                          </td>
+                        ))}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
 
           <details className="results-raw-response">
             <summary>Raw solve response</summary>

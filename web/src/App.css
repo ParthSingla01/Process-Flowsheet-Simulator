@@ -1933,17 +1933,51 @@ button {
 
 .results-panel-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 10px 14px;
   margin-bottom: 10px;
 }
 
 .results-header-actions {
   display: flex;
   flex: 0 0 auto;
+  flex-wrap: wrap;
   align-items: center;
   gap: 7px;
+}
+
+.results-view-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--panel-raised);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.results-view-button {
+  min-height: 25px;
+  padding: 4px 9px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.results-view-button:hover {
+  color: var(--text);
+  background: var(--panel-hover);
+}
+
+.results-view-button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
 .panel-close-button {
@@ -1976,6 +2010,160 @@ button {
   border: 1px dashed var(--border-strong);
   border-radius: 8px;
   font-size: 10px;
+}
+
+.results-chart-section {
+  min-width: 0;
+}
+
+.results-chart-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px 12px;
+  margin-bottom: 7px;
+}
+
+.results-chart-metric-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 680;
+}
+
+.results-chart-metric-control select {
+  min-height: 29px;
+  padding: 4px 27px 4px 8px;
+  color: var(--text);
+  background: var(--panel-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  font-size: 9px;
+}
+
+.results-chart-stream-count {
+  color: var(--subtle);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.results-chart-content {
+  min-width: 0;
+}
+
+.results-chart-scroll {
+  max-height: 230px;
+  min-height: 110px;
+  overflow: auto;
+  background: color-mix(in srgb, var(--panel-raised) 55%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  scrollbar-color: var(--border-strong) transparent;
+  scrollbar-width: thin;
+}
+
+.results-chart-svg {
+  display: block;
+  width: 100%;
+  min-width: 700px;
+  height: auto;
+  font-family: inherit;
+}
+
+.results-chart-column-heading,
+.results-chart-axis-title {
+  fill: var(--subtle);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.035em;
+}
+
+.results-chart-grid-line {
+  stroke: var(--border-subtle);
+  stroke-dasharray: 3 4;
+  stroke-width: 1;
+}
+
+.results-chart-axis-line {
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+
+.results-chart-tick-label {
+  fill: var(--subtle);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.results-chart-stream-label {
+  fill: var(--text);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.results-chart-track {
+  fill: color-mix(in srgb, var(--panel-hover) 78%, transparent);
+}
+
+.results-chart-total-bar {
+  fill: var(--accent);
+  stroke: color-mix(in srgb, var(--accent) 62%, white 10%);
+  stroke-width: 0.7;
+}
+
+.results-chart-value-label {
+  fill: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+}
+
+.results-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  margin: 0 0 7px;
+  padding: 0;
+  list-style: none;
+}
+
+.results-chart-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 9px;
+}
+
+.results-chart-legend-swatch {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 9px;
+  border: 1px solid color-mix(in srgb, var(--text) 22%, transparent);
+  border-radius: 3px;
+}
+
+.results-chart-caption {
+  margin: 5px 2px 0;
+  color: var(--subtle);
+  font-size: 8px;
+  line-height: 1.4;
+}
+
+.results-chart-empty {
+  display: grid;
+  min-height: 110px;
+  place-items: center;
+  padding: 12px;
+  color: var(--muted);
+  background: var(--panel-raised);
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  font-size: 10px;
+  text-align: center;
 }
 
 .results-panel-header h2 {
